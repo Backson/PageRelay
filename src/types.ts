@@ -12,6 +12,30 @@ export type FieldAttribute = 'text' | 'href' | 'src' | 'value' | 'attr';
 
 export type FieldScope = 'row' | 'page';
 
+export type WebhookAuthType = 'none' | 'bearer' | 'header';
+
+export type WebhookMethod = 'POST' | 'PUT';
+
+export type WebhookPayloadMode = 'rows' | 'grouped';
+
+export interface FilterWebhookConfig {
+  enabled: boolean;
+  url: string;
+  method: WebhookMethod;
+  authType: WebhookAuthType;
+  authHeaderName?: string;
+  authToken?: string;
+  customHeaders?: string;
+  payloadMode: WebhookPayloadMode;
+  timestampKey?: string;
+  groupsKey?: string;
+  groupByColumn?: string;
+  groupFieldMap?: string;
+  itemsKey?: string;
+  itemFieldMap?: string;
+  coerceNumbers?: boolean;
+}
+
 export interface FieldMapping {
   id: string;
   column: string;
@@ -38,6 +62,7 @@ export interface CollectionFilter {
   replaceMissingRows?: boolean;
   settleDelayMs: number;
   sheetName?: string;
+  webhook?: FilterWebhookConfig;
 }
 
 export interface UrlRule {
@@ -112,6 +137,29 @@ export type WorkspaceTab = 'configure' | 'test' | 'files' | 'guide';
 
 export function createId(prefix = 'id'): string {
   return `${prefix}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
+}
+
+export function createDefaultWebhookConfig(
+  overrides: Partial<FilterWebhookConfig> = {}
+): FilterWebhookConfig {
+  return {
+    enabled: false,
+    url: '',
+    method: 'POST',
+    authType: 'bearer',
+    authHeaderName: 'X-API-Key',
+    authToken: '',
+    customHeaders: '',
+    payloadMode: 'rows',
+    timestampKey: 'captured_at',
+    groupsKey: 'records',
+    groupByColumn: '',
+    groupFieldMap: '',
+    itemsKey: 'items',
+    itemFieldMap: '',
+    coerceNumbers: true,
+    ...overrides,
+  };
 }
 
 export function createDefaultFilter(overrides: Partial<CollectionFilter> = {}): CollectionFilter {

@@ -17,12 +17,21 @@ import type {
   ExtensionConfig,
   FieldAttribute,
   FieldScope,
+  FilterWebhookConfig,
   OutputFormat,
   ScrapeStrategy,
   ShortcutPreset,
   UrlRule,
+  WebhookAuthType,
+  WebhookMethod,
+  WebhookPayloadMode,
 } from '../types';
-import { createDefaultFilter, createDefaultUrlRule, createId } from '../types';
+import {
+  createDefaultFilter,
+  createDefaultUrlRule,
+  createDefaultWebhookConfig,
+  createId,
+} from '../types';
 import {
   buildAllRulesExport,
   buildSingleUrlExport,
@@ -1021,6 +1030,334 @@ export function ConfigureView({
                                     />
                                   </label>
                                 </div>
+
+                                {/* Per-filter JSON API / Webhook POST */}
+                                <div className="ml-7 rounded-lg border border-slate-200 bg-slate-50/70 p-3">
+                                  <div className="flex flex-wrap items-center justify-between gap-2">
+                                    <label className="inline-flex cursor-pointer items-center gap-2 text-xs font-semibold text-slate-800">
+                                      <input
+                                        type="checkbox"
+                                        checked={Boolean(filter.webhook?.enabled)}
+                                        onChange={(e) => {
+                                          const current =
+                                            filter.webhook ?? createDefaultWebhookConfig();
+                                          updateFilter(rule.id, filter.id, {
+                                            webhook: {
+                                              ...current,
+                                              enabled: e.target.checked,
+                                            },
+                                          });
+                                        }}
+                                        className="h-3.5 w-3.5 rounded border-slate-300 text-blue-700"
+                                      />
+                                      POST JSON snapshot to Webhook API
+                                    </label>
+                                    {filter.webhook?.enabled && (
+                                      <span className="font-mono text-[10px] text-slate-500">
+                                        {filter.webhook.method} ·{' '}
+                                        {filter.webhook.payloadMode === 'grouped'
+                                          ? 'grouped'
+                                          : 'rows'}
+                                      </span>
+                                    )}
+                                  </div>
+
+                                  {filter.webhook?.enabled && (() => {
+                                    const wh: FilterWebhookConfig = {
+                                      ...createDefaultWebhookConfig(),
+                                      ...filter.webhook,
+                                    };
+                                    const patchWebhook = (patch: Partial<FilterWebhookConfig>) =>
+                                      updateFilter(rule.id, filter.id, {
+                                        webhook: { ...wh, ...patch },
+                                      });
+                                    const trimmedUrl = wh.url.trim();
+                                    const urlWarning =
+                                      trimmedUrl && !/^https:\/\//i.test(trimmedUrl)
+                                        ? 'Endpoint URL must start with https://.'
+                                        : '';
+
+                                    return (
+                                      <div className="mt-3 space-y-2.5 text-xs">
+                                        <div className="grid grid-cols-1 gap-2 sm:grid-cols-[100px_minmax(0,1fr)]">
+                                          <label className="block">
+                                            <span className="mb-1 block text-[11px] font-medium text-slate-600">
+                                              Method
+                                            </span>
+                                            <select
+                                              value={wh.method}
+                                              onChange={(e) =>
+                                                patchWebhook({
+                                                  method: e.target.value as WebhookMethod,
+                                                })
+                                              }
+                                              className="w-full rounded-md border border-slate-300 bg-white px-2 py-1.5 text-xs text-slate-900 focus:border-blue-600 focus:outline-none"
+                                            >
+                                              <option value="POST">POST</option>
+                                              <option value="PUT">PUT</option>
+                                            </select>
+                                          </label>
+                                          <label className="block">
+                                            <span className="mb-1 block text-[11px] font-medium text-slate-600">
+                                              Endpoint URL
+                                            </span>
+                                            <input
+                                              type="url"
+                                              value={wh.url}
+                                              onChange={(e) =>
+                                                patchWebhook({ url: e.target.value })
+                                              }
+                                              placeholder="https://api.example.com/v1/snapshot"
+                                              className="w-full rounded-md border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-[11px] text-slate-900 focus:border-blue-600 focus:outline-none"
+                                            />
+                                          </label>
+                                        </div>
+                                        {urlWarning && (
+                                          <p className="text-[11px] font-medium text-amber-800">
+                                            {urlWarning}
+                                          </p>
+                                        )}
+
+                                        <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+                                          <label className="block">
+                                            <span className="mb-1 block text-[11px] font-medium text-slate-600">
+                                              Auth
+                                            </span>
+                                            <select
+                                              value={wh.authType}
+                                              onChange={(e) =>
+                                                patchWebhook({
+                                                  authType: e.target.value as WebhookAuthType,
+                                                })
+                                              }
+                                              className="w-full rounded-md border border-slate-300 bg-white px-2 py-1.5 text-xs text-slate-900 focus:border-blue-600 focus:outline-none"
+                                            >
+                                              <option value="bearer">Bearer token</option>
+                                              <option value="header">Custom header</option>
+                                              <option value="none">None</option>
+                                            </select>
+                                          </label>
+                                          {wh.authType === 'header' && (
+                                            <label className="block">
+                                              <span className="mb-1 block text-[11px] font-medium text-slate-600">
+                                                Header name
+                                              </span>
+                                              <input
+                                                type="text"
+                                                value={wh.authHeaderName ?? 'X-API-Key'}
+                                                onChange={(e) =>
+                                                  patchWebhook({ authHeaderName: e.target.value })
+                                                }
+                                                placeholder="X-API-Key"
+                                                className="w-full rounded-md border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-[11px] text-slate-900 focus:border-blue-600 focus:outline-none"
+                                              />
+                                            </label>
+                                          )}
+                                          {wh.authType !== 'none' && (
+                                            <label
+                                              className={
+                                                wh.authType === 'bearer'
+                                                  ? 'block sm:col-span-2'
+                                                  : 'block'
+                                              }
+                                            >
+                                              <span className="mb-1 block text-[11px] font-medium text-slate-600">
+                                                Token / API key
+                                              </span>
+                                              <input
+                                                type="password"
+                                                autoComplete="off"
+                                                value={wh.authToken ?? ''}
+                                                onChange={(e) =>
+                                                  patchWebhook({ authToken: e.target.value })
+                                                }
+                                                placeholder="Optional here — can be set inside extension Options"
+                                                className="w-full rounded-md border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-[11px] text-slate-900 focus:border-blue-600 focus:outline-none"
+                                              />
+                                            </label>
+                                          )}
+                                        </div>
+                                        {wh.authType !== 'none' && (
+                                          <p className="text-[11px] text-slate-500">
+                                            Tokens are omitted when exporting JSON rules and kept
+                                            only inside your extension&apos;s local storage.
+                                          </p>
+                                        )}
+
+                                        <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+                                          <label className="block">
+                                            <span className="mb-1 block text-[11px] font-medium text-slate-600">
+                                              Payload shape
+                                            </span>
+                                            <select
+                                              value={wh.payloadMode}
+                                              onChange={(e) => {
+                                                const nextMode = e.target
+                                                  .value as WebhookPayloadMode;
+                                                patchWebhook({
+                                                  payloadMode: nextMode,
+                                                  groupsKey:
+                                                    nextMode === 'grouped' &&
+                                                    (!wh.groupsKey || wh.groupsKey === 'records')
+                                                      ? 'groups'
+                                                      : nextMode === 'rows' &&
+                                                          wh.groupsKey === 'groups'
+                                                        ? 'records'
+                                                        : wh.groupsKey,
+                                                });
+                                              }}
+                                              className="w-full rounded-md border border-slate-300 bg-white px-2 py-1.5 text-xs text-slate-900 focus:border-blue-600 focus:outline-none"
+                                            >
+                                              <option value="rows">Flat rows array</option>
+                                              <option value="grouped">
+                                                Grouped snapshot (parent → items)
+                                              </option>
+                                            </select>
+                                          </label>
+                                          <label className="block">
+                                            <span className="mb-1 block text-[11px] font-medium text-slate-600">
+                                              Timestamp key
+                                            </span>
+                                            <input
+                                              type="text"
+                                              value={wh.timestampKey ?? ''}
+                                              onChange={(e) =>
+                                                patchWebhook({ timestampKey: e.target.value })
+                                              }
+                                              placeholder="captured_at (optional)"
+                                              className="w-full rounded-md border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-[11px] text-slate-900 focus:border-blue-600 focus:outline-none"
+                                            />
+                                          </label>
+                                          <label className="block">
+                                            <span className="mb-1 block text-[11px] font-medium text-slate-600">
+                                              {wh.payloadMode === 'grouped'
+                                                ? 'Groups array key'
+                                                : 'Rows array key'}
+                                            </span>
+                                            <input
+                                              type="text"
+                                              value={wh.groupsKey ?? ''}
+                                              onChange={(e) =>
+                                                patchWebhook({ groupsKey: e.target.value })
+                                              }
+                                              placeholder={
+                                                wh.payloadMode === 'grouped' ? 'groups' : 'records'
+                                              }
+                                              className="w-full rounded-md border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-[11px] text-slate-900 focus:border-blue-600 focus:outline-none"
+                                            />
+                                          </label>
+                                        </div>
+
+                                        {wh.payloadMode === 'grouped' && (
+                                          <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                                            <label className="block">
+                                              <span className="mb-1 block text-[11px] font-medium text-slate-600">
+                                                Group-by column
+                                              </span>
+                                              <input
+                                                type="text"
+                                                value={wh.groupByColumn ?? ''}
+                                                onChange={(e) =>
+                                                  patchWebhook({ groupByColumn: e.target.value })
+                                                }
+                                                placeholder="e.g. location"
+                                                className="w-full rounded-md border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-[11px] text-slate-900 focus:border-blue-600 focus:outline-none"
+                                              />
+                                            </label>
+                                            <label className="block">
+                                              <span className="mb-1 block text-[11px] font-medium text-slate-600">
+                                                Items array key
+                                              </span>
+                                              <input
+                                                type="text"
+                                                value={wh.itemsKey ?? 'items'}
+                                                onChange={(e) =>
+                                                  patchWebhook({ itemsKey: e.target.value })
+                                                }
+                                                placeholder="items"
+                                                className="w-full rounded-md border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-[11px] text-slate-900 focus:border-blue-600 focus:outline-none"
+                                              />
+                                            </label>
+                                            <label className="block">
+                                              <span className="mb-1 block text-[11px] font-medium text-slate-600">
+                                                Group fields (json_key=column)
+                                              </span>
+                                              <textarea
+                                                rows={2}
+                                                value={wh.groupFieldMap ?? ''}
+                                                onChange={(e) =>
+                                                  patchWebhook({ groupFieldMap: e.target.value })
+                                                }
+                                                placeholder="name=location, capacity=capacity"
+                                                className="w-full resize-y rounded-md border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-[11px] text-slate-900 focus:border-blue-600 focus:outline-none"
+                                              />
+                                            </label>
+                                            <label className="block">
+                                              <span className="mb-1 block text-[11px] font-medium text-slate-600">
+                                                Item fields (json_key=column)
+                                              </span>
+                                              <textarea
+                                                rows={2}
+                                                value={wh.itemFieldMap ?? ''}
+                                                onChange={(e) =>
+                                                  patchWebhook({ itemFieldMap: e.target.value })
+                                                }
+                                                placeholder="name=title, quantity=amount"
+                                                className="w-full resize-y rounded-md border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-[11px] text-slate-900 focus:border-blue-600 focus:outline-none"
+                                              />
+                                            </label>
+                                          </div>
+                                        )}
+
+                                        {wh.payloadMode === 'rows' && (
+                                          <label className="block">
+                                            <span className="mb-1 block text-[11px] font-medium text-slate-600">
+                                              Optional row field map (json_key=column)
+                                            </span>
+                                            <input
+                                              type="text"
+                                              value={wh.itemFieldMap ?? ''}
+                                              onChange={(e) =>
+                                                patchWebhook({ itemFieldMap: e.target.value })
+                                              }
+                                              placeholder="Leave blank to send all extracted columns"
+                                              className="w-full rounded-md border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-[11px] text-slate-900 focus:border-blue-600 focus:outline-none"
+                                            />
+                                          </label>
+                                        )}
+
+                                        <div className="flex flex-wrap items-center justify-between gap-3">
+                                          <label className="inline-flex cursor-pointer items-center gap-1.5 text-[11px] text-slate-700">
+                                            <input
+                                              type="checkbox"
+                                              checked={wh.coerceNumbers !== false}
+                                              onChange={(e) =>
+                                                patchWebhook({ coerceNumbers: e.target.checked })
+                                              }
+                                              className="h-3.5 w-3.5 rounded border-slate-300 text-blue-700"
+                                            />
+                                            Convert numeric strings to JSON numbers
+                                          </label>
+                                        </div>
+
+                                        <label className="block">
+                                          <span className="mb-1 block text-[11px] font-medium text-slate-600">
+                                            Extra headers (optional, one per line: Header: value)
+                                          </span>
+                                          <textarea
+                                            rows={2}
+                                            value={wh.customHeaders ?? ''}
+                                            onChange={(e) =>
+                                              patchWebhook({ customHeaders: e.target.value })
+                                            }
+                                            placeholder="X-Environment: staging"
+                                            className="w-full resize-y rounded-md border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-[11px] text-slate-900 focus:border-blue-600 focus:outline-none"
+                                          />
+                                        </label>
+                                      </div>
+                                    );
+                                  })()}
+                                </div>
                               </div>
                             ))
                           )}
@@ -1115,13 +1452,25 @@ export function ConfigureView({
             </div>
             <div className="flex items-center justify-between">
               <span>Outbound network calls</span>
-              <span
-                className={`font-semibold ${
-                  config.googleSheetsEnabled ? 'text-blue-700' : 'text-emerald-700'
-                }`}
-              >
-                {config.googleSheetsEnabled ? 'Sheet POST on demand' : 'None (100% local)'}
-              </span>
+              {(() => {
+                const hasWebhook = config.urlRules.some((r) =>
+                  r.filters.some((f) => f.webhook?.enabled)
+                );
+                const enabledLabels: string[] = [];
+                if (config.googleSheetsEnabled) enabledLabels.push('Sheets');
+                if (hasWebhook) enabledLabels.push('Webhook');
+                return (
+                  <span
+                    className={`font-semibold ${
+                      enabledLabels.length > 0 ? 'text-blue-700' : 'text-emerald-700'
+                    }`}
+                  >
+                    {enabledLabels.length > 0
+                      ? `${enabledLabels.join(' + ')} on demand`
+                      : 'None (100% local)'}
+                  </span>
+                );
+              })()}
             </div>
             <div className="flex items-center justify-between">
               <span>ZIP engine</span>

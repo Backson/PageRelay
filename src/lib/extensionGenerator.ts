@@ -45,12 +45,28 @@ function generateManifest(config: ExtensionConfig): string {
       : ['<all_urls>'];
 
   const hostPermissions = [...contentHostPatterns];
-  if (config.googleSheetsEnabled && !config.allowAllHostsPermission) {
-    for (const pattern of [
-      'https://script.google.com/*',
-      'https://script.googleusercontent.com/*',
-    ]) {
-      if (!hostPermissions.includes(pattern)) hostPermissions.push(pattern);
+  if (!config.allowAllHostsPermission) {
+    if (config.googleSheetsEnabled) {
+      for (const pattern of [
+        'https://script.google.com/*',
+        'https://script.googleusercontent.com/*',
+      ]) {
+        if (!hostPermissions.includes(pattern)) hostPermissions.push(pattern);
+      }
+    }
+    for (const rule of config.urlRules) {
+      for (const flt of rule.filters) {
+        const whUrl = flt.webhook?.enabled ? flt.webhook.url.trim() : '';
+        if (!whUrl || !/^https:\/\//i.test(whUrl)) continue;
+        try {
+          const originPattern = new URL(whUrl).origin + '/*';
+          if (!hostPermissions.includes(originPattern)) {
+            hostPermissions.push(originPattern);
+          }
+        } catch {
+          // Invalid URL ignored here; validated in UI/options/runtime
+        }
+      }
     }
   }
 
@@ -925,6 +941,11 @@ ext.runtime.onInstalled.addListener(async () => {
     contexts: ['page'],
   });
   ext.contextMenus.create({
+    id: 'pagerelay-post-webhooks',
+    title: 'Post JSON Snapshot to Webhook API',
+    contexts: ['page'],
+  });
+  ext.contextMenus.create({
     id: 'pagerelay-clear-session',
     title: 'Clear Collected Data (Discard)',
     contexts: ['page'],
@@ -1608,6 +1629,276 @@ async function postToGoogleSheet() {
   }
 }
 
+function parseFieldMap(raw) {
+  const entries = String(raw || '')
+    .split(/[\\n,]+/)
+    .map((part) => part.trim())
+    .filter(Boolean);
+  const result = [];
+  for (const entry of entries) {
+    const sepIdx = entry.indexOf('=') >= 0 ? entry.indexOf('=') : entry.indexOf(':');
+    if (sepIdx >= 0) {
+      const targetKey = entry.slice(0, sepIdx).trim();
+      const sourceColumn = entry.slice(sepIdx + 1).trim();
+      if (targetKey && sourceColumn) result.push({ targetKey, sourceColumn });
+    } else {
+      result.push({ targetKey: entry, sourceColumn: entry });
+    }
+  }
+  return result;
+}
+
+function coerceWebhookValue(raw, coerceNumbers) {
+  const cleaned = stripNumberSeparators(raw);
+  if (coerceNumbers === false || cleaned === '') return cleaned;
+  if (/^-?\\d+(?:\\.\\d+)?$/.test(cleaned)) {
+    const num = Number(cleaned);
+    if (Number.isFinite(num) && (cleaned.indexOf('.') >= 0 || Number.isSafeInteger(num))) {
+      return num;
+    }
+  }
+  return cleaned;
+}
+
+function buildWebhookPayload(records, webhook) {
+  const coerce = webhook.coerceNumbers !== false;
+  const timestampKey = String(webhook.timestampKey || '').trim();
+  const capturedAt = new Date().toISOString().replace(/\\.\\d{3}Z$/, 'Z');
+  const mode = webhook.payloadMode === 'grouped' ? 'grouped' : 'rows';
+
+  const colSet = new Set();
+  for (const row of records) {
+    for (const key of Object.keys(row || {})) colSet.add(key);
+  }
+  const allCols = Array.from(colSet);
+
+  if (mode === 'rows') {
+    const itemMap = parseFieldMap(webhook.itemFieldMap);
+    const mapped = records.map((row) => {
+      const out = {};
+      if (itemMap.length > 0) {
+        for (const pair of itemMap) {
+          out[pair.targetKey] = coerceWebhookValue(row[pair.sourceColumn], coerce);
+        }
+      } else {
+        for (const col of allCols) {
+          out[col] = coerceWebhookValue(row[col], coerce);
+        }
+      }
+      return out;
+    });
+    const arrayKey = String(webhook.groupsKey || '').trim();
+    if (arrayKey || timestampKey) {
+      const wrapper = {};
+      if (timestampKey) wrapper[timestampKey] = capturedAt;
+      wrapper[arrayKey || 'rows'] = mapped;
+      return wrapper;
+    }
+    return mapped;
+  }
+
+  const groupMap = parseFieldMap(webhook.groupFieldMap);
+  const groupColsUsed = new Set(groupMap.map((m) => m.sourceColumn.trim().toLowerCase()));
+  const groupByCol = String(webhook.groupByColumn || '').trim() || (groupMap[0] ? groupMap[0].sourceColumn : '');
+
+  const explicitItemMap = parseFieldMap(webhook.itemFieldMap);
+  const itemMap =
+    explicitItemMap.length > 0
+      ? explicitItemMap
+      : allCols
+          .filter((col) => {
+            const lower = col.trim().toLowerCase();
+            return lower !== groupByCol.trim().toLowerCase() && !groupColsUsed.has(lower);
+          })
+          .map((col) => ({ targetKey: col, sourceColumn: col }));
+
+  const itemsKey = String(webhook.itemsKey || 'items').trim() || 'items';
+  const groupsKey = String(webhook.groupsKey || 'groups').trim() || 'groups';
+  const groups = new Map();
+
+  for (const row of records) {
+    const rawKey = groupByCol ? String(row[groupByCol] == null ? '' : row[groupByCol]).trim() : '__default__';
+    const mapKey = rawKey.toLowerCase();
+    let group = groups.get(mapKey);
+    if (!group) {
+      group = { fields: {}, items: [] };
+      groups.set(mapKey, group);
+    }
+    for (const pair of groupMap) {
+      const val = coerceWebhookValue(row[pair.sourceColumn], coerce);
+      if (val !== '' || !(pair.targetKey in group.fields)) {
+        group.fields[pair.targetKey] = val;
+      }
+    }
+    if (groupMap.length === 0 && groupByCol) {
+      const val = coerceWebhookValue(row[groupByCol], coerce);
+      if (val !== '' || !('name' in group.fields)) {
+        group.fields.name = val;
+      }
+    }
+    if (itemMap.length > 0) {
+      const itemObj = {};
+      let hasAnyValue = false;
+      for (const pair of itemMap) {
+        const val = coerceWebhookValue(row[pair.sourceColumn], coerce);
+        if (val !== '') hasAnyValue = true;
+        itemObj[pair.targetKey] = val;
+      }
+      if (hasAnyValue) group.items.push(itemObj);
+    }
+  }
+
+  const groupList = Array.from(groups.values()).map((g) => ({
+    ...g.fields,
+    [itemsKey]: g.items,
+  }));
+
+  const payload = {};
+  if (timestampKey) payload[timestampKey] = capturedAt;
+  payload[groupsKey] = groupList;
+  return payload;
+}
+
+function parseCustomHeaders(raw) {
+  const headers = {};
+  const lines = String(raw || '').split(/\\r?\\n/);
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    const idx = trimmed.indexOf(':');
+    if (idx <= 0) continue;
+    const name = trimmed.slice(0, idx).trim();
+    const val = trimmed.slice(idx + 1).trim();
+    if (name && val) headers[name] = val;
+  }
+  return headers;
+}
+
+async function getRulesList() {
+  const stored = await ext.storage.local.get(['pagerelayRules']);
+  return Array.isArray(stored.pagerelayRules) ? stored.pagerelayRules : DEFAULT_RULES;
+}
+
+function findFilterWebhookEntries(rules) {
+  const entries = [];
+  for (const rule of rules || []) {
+    for (const flt of rule.filters || []) {
+      if (flt && flt.webhook && flt.webhook.enabled) {
+        entries.push({
+          urlRuleId: rule.id,
+          urlRuleName: rule.name || rule.id,
+          filterId: flt.id,
+          filterName: flt.name || flt.id,
+          webhook: flt.webhook,
+        });
+      }
+    }
+  }
+  return entries;
+}
+
+async function postToWebhooks() {
+  const [store, rules] = await Promise.all([getStore(), getRulesList()]);
+  const targets = findFilterWebhookEntries(rules);
+  if (targets.length === 0) {
+    const msg = 'No filters have Webhook API POST enabled. Enable it in Rules (Options).';
+    notify('Webhook POST failed', msg);
+    return { ok: false, error: msg, results: [], errors: [msg] };
+  }
+
+  const results = [];
+  const errors = [];
+
+  for (const target of targets) {
+    const label = target.urlRuleName + ' / ' + target.filterName;
+    const wh = target.webhook || {};
+    const url = String(wh.url || '').trim();
+    if (!/^https:\\/\\//i.test(url)) {
+      errors.push(label + ': Endpoint URL must start with https://.');
+      continue;
+    }
+
+    const urlBucket = store.buckets[target.urlRuleId];
+    const fltBucket = urlBucket && urlBucket.filters ? urlBucket.filters[target.filterId] : null;
+    if (!fltBucket || !fltBucket.entries || fltBucket.entries.length === 0) {
+      continue;
+    }
+
+    const { records } = prepareFilterRecords(fltBucket);
+    if (records.length === 0) continue;
+
+    const authType = wh.authType || 'bearer';
+    const token = String(wh.authToken || '').trim();
+    if (authType !== 'none' && !token) {
+      errors.push(label + ': Missing API token. Set it in Rules (Options).');
+      continue;
+    }
+
+    const headers = {
+      ...parseCustomHeaders(wh.customHeaders),
+      'Content-Type': 'application/json',
+    };
+    if (authType === 'bearer') {
+      headers.Authorization = 'Bearer ' + token;
+    } else if (authType === 'header') {
+      const headerName = String(wh.authHeaderName || 'X-API-Key').trim() || 'X-API-Key';
+      headers[headerName] = token;
+    }
+
+    const payload = buildWebhookPayload(records, wh);
+    const method = wh.method === 'PUT' ? 'PUT' : 'POST';
+
+    try {
+      const res = await fetch(url, {
+        method,
+        headers,
+        credentials: 'omit',
+        body: JSON.stringify(payload),
+      });
+      const text = String(await res.text() || '').trim();
+      if (!res.ok) {
+        const snippet = text.replace(/<[^>]+>/g, ' ').replace(/\\s+/g, ' ').trim().slice(0, 180);
+        errors.push(label + ': HTTP ' + res.status + (snippet ? ' — ' + snippet : ''));
+        continue;
+      }
+      results.push({ filterName: target.filterName, urlRuleName: target.urlRuleName, rows: records.length, status: res.status });
+    } catch (err) {
+      const rawMsg = (err && err.message) || String(err || 'Network error');
+      errors.push(
+        label +
+          ': ' +
+          rawMsg +
+          ' (check endpoint URL, CORS headers, and extension host permissions).'
+      );
+    }
+  }
+
+  if (results.length === 0 && errors.length === 0) {
+    const msg = 'No collected rows yet for any filter with Webhook POST enabled.';
+    notify('Nothing to post yet', msg);
+    return { ok: false, error: msg, results, errors };
+  }
+
+  if (errors.length > 0 && results.length === 0) {
+    const msg = errors.join(' | ');
+    console.error('[PageRelay]', msg);
+    notify('Webhook POST failed', msg);
+    return { ok: false, error: msg, results, errors };
+  }
+
+  const totalRows = results.reduce((sum, r) => sum + r.rows, 0);
+  if (errors.length > 0) {
+    notify(
+      'Webhook POST partial',
+      'Posted ' + results.length + ' filter(s) (' + totalRows + ' rows), ' + errors.length + ' failed.'
+    );
+    return { ok: false, partial: true, error: errors.join(' | '), results, errors, totalRows };
+  }
+
+  notify('Webhook POST succeeded', 'Posted ' + results.length + ' filter(s) (' + totalRows + ' rows).');
+  return { ok: true, results, errors: [], totalRows };
+}
+
 ext.commands.onCommand.addListener(async (command) => {
   if (command === 'download-zip') {
     await downloadSessionZip();
@@ -1621,6 +1912,8 @@ ${
     await downloadSessionZip();
   } else if (info.menuItemId === 'pagerelay-post-sheet') {
     await postToGoogleSheet();
+  } else if (info.menuItemId === 'pagerelay-post-webhooks') {
+    await postToWebhooks();
   } else if (info.menuItemId === 'pagerelay-clear-session') {
     await clearSession();
   }
@@ -1643,8 +1936,8 @@ ext.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   }
 
   if (msg.type === 'PAGERELAY_GET_SUMMARY') {
-    Promise.all([getStore(), getGlobals(), ext.storage.local.get(['pagerelayPaused'])])
-      .then(([store, globals, flags]) => {
+    Promise.all([getStore(), getGlobals(), getRulesList(), ext.storage.local.get(['pagerelayPaused'])])
+      .then(([store, globals, rules, flags]) => {
         const urls = Object.values(store.buckets).map((ub) => ({
           urlRuleId: ub.urlRuleId,
           name: ub.name,
@@ -1660,6 +1953,10 @@ ext.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
           (sum, u) => sum + u.filters.reduce((s, f) => s + f.count, 0),
           0
         );
+        const webhookTargets = findFilterWebhookEntries(rules);
+        const webhooksConfigured = webhookTargets.some((t) =>
+          /^https:\\/\\//i.test(String(t.webhook.url || '').trim())
+        );
         sendResponse({
           ok: true,
           startedAt: store.startedAt,
@@ -1670,6 +1967,8 @@ ext.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
           paused: Boolean(flags.pagerelayPaused),
           googleSheetsEnabled: Boolean(globals.googleSheetsEnabled),
           googleSheetsConfigured: /^https:\\/\\//i.test(String(globals.googleSheetsWebhookUrl || '').trim()),
+          webhooksEnabled: webhookTargets.length > 0,
+          webhooksConfigured,
         });
       })
       .catch(replyError);
@@ -1697,6 +1996,11 @@ ext.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
 
   if (msg.type === 'PAGERELAY_POST_SHEET') {
     postToGoogleSheet().then((res) => sendResponse(res)).catch(replyError);
+    return true;
+  }
+
+  if (msg.type === 'PAGERELAY_POST_WEBHOOKS') {
+    postToWebhooks().then((res) => sendResponse(res)).catch(replyError);
     return true;
   }
 
@@ -1758,6 +2062,7 @@ function generatePopupHtml(config: ExtensionConfig): string {
       <div class="actions">
         <button id="btn-download" class="btn-primary">Download .zip Archive</button>
         <button id="btn-post-sheet" class="btn-sheets" hidden>Post to Google Sheet</button>
+        <button id="btn-post-webhook" class="btn-webhook" hidden>Post to API Webhook</button>
         <div class="action-grid-3">
           <button id="btn-capture" class="btn-secondary">Capture Now</button>
           <button id="btn-pick" class="btn-secondary">Pick Rows</button>
@@ -1869,6 +2174,19 @@ h1 { margin: 0; font-size: 16px; font-weight: 700; letter-spacing: -0.02em; }
 }
 .btn-sheets:hover { background: #166534; }
 .btn-sheets:disabled { opacity: 0.5; cursor: not-allowed; }
+.btn-webhook {
+  width: 100%;
+  padding: 9px 14px;
+  background: #1d4ed8;
+  color: #fff;
+  border: none;
+  border-radius: 8px;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.btn-webhook:hover { background: #1e40af; }
+.btn-webhook:disabled { opacity: 0.5; cursor: not-allowed; }
 .action-grid-3 { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 6px; }
 .btn-secondary {
   padding: 8px 10px;
@@ -1940,6 +2258,12 @@ function renderSummary(summary) {
   sheetBtn.title = !summary.googleSheetsConfigured
     ? 'Set your Google Sheets Web App URL in Rules (Settings)'
     : 'Overwrite each filter tab in your Google Sheet';
+  const whBtn = document.getElementById('btn-post-webhook');
+  whBtn.hidden = !summary.webhooksEnabled;
+  whBtn.disabled = summary.totalRows === 0 || !summary.webhooksConfigured;
+  whBtn.title = !summary.webhooksConfigured
+    ? 'Set a valid https:// Webhook URL in Rules (Options)'
+    : 'POST JSON snapshot(s) to configured Webhook API endpoints';
 
   const pauseBtn = document.getElementById('toggle-pause');
   const stateLabel = document.getElementById('active-state');
@@ -2033,6 +2357,31 @@ document.getElementById('btn-post-sheet').addEventListener('click', async () => 
     showStatus('Could not post to Google Sheet: ' + ((err && err.message) || 'Unexpected error.'), true);
   } finally {
     btn.textContent = 'Post to Google Sheet';
+    try {
+      const summary = await ext.runtime.sendMessage({ type: 'PAGERELAY_GET_SUMMARY' });
+      if (summary && summary.ok !== false) renderSummary(summary);
+    } catch (_) {}
+  }
+});
+
+document.getElementById('btn-post-webhook').addEventListener('click', async () => {
+  const btn = document.getElementById('btn-post-webhook');
+  btn.disabled = true;
+  btn.textContent = 'Posting JSON…';
+  try {
+    const res = await ext.runtime.sendMessage({ type: 'PAGERELAY_POST_WEBHOOKS' });
+    if (res && res.ok) {
+      const details = Array.isArray(res.results)
+        ? ' (' + res.results.map((r) => r.filterName + ': ' + r.rows).join(', ') + ')'
+        : '';
+      showStatus('Posted ' + res.results.length + ' webhook snapshot(s)' + details + '.', false);
+    } else {
+      showStatus((res && res.error) || 'Could not post to Webhook API.', true);
+    }
+  } catch (err) {
+    showStatus('Could not post to Webhook API: ' + ((err && err.message) || 'Unexpected error.'), true);
+  } finally {
+    btn.textContent = 'Post to API Webhook';
     try {
       const summary = await ext.runtime.sendMessage({ type: 'PAGERELAY_GET_SUMMARY' });
       if (summary && summary.ok !== false) renderSummary(summary);
@@ -2185,6 +2534,12 @@ function generateOptionsHtml(): string {
       .globals { background: #fff; border: 1px solid #e2e8f0; border-radius: 12px; padding: 16px 18px; margin-bottom: 14px; display: grid; grid-template-columns: 1.5fr 1fr 1fr auto; gap: 12px; align-items: end; }
       .sheets-card { background: #fff; border: 1px solid #e2e8f0; border-radius: 12px; padding: 16px 18px; margin-bottom: 20px; display: grid; grid-template-columns: auto 1fr; gap: 12px 16px; align-items: end; }
       .sheets-hint { grid-column: 1 / -1; margin: 0; font-size: 11px; color: #64748b; line-height: 1.45; }
+      textarea { display: block; width: 100%; margin-top: 4px; padding: 7px 9px; border: 1px solid #cbd5e1; border-radius: 6px; font-size: 11px; font-family: ui-monospace, monospace; resize: vertical; }
+      .wh-box { margin-top: 10px; border: 1px solid #e2e8f0; border-radius: 8px; background: #f8fafc; padding: 8px 10px; }
+      .wh-box summary { cursor: pointer; font-size: 12px; font-weight: 600; color: #334155; }
+      .wh-grid { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 8px; margin-top: 8px; align-items: end; }
+      .wh-grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 8px; align-items: end; }
+      .wh-note { margin: 6px 0 0; font-size: 11px; color: #64748b; }
     </style>
   </head>
   <body>
@@ -2272,6 +2627,43 @@ function uid(prefix) {
   return prefix + '_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 6);
 }
 
+function escAttr(v) {
+  return String(v == null ? '' : v)
+    .replace(/&/g, '&amp;')
+    .replace(/"/g, '&quot;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+}
+
+function defaultWebhook() {
+  return {
+    enabled: false,
+    url: '',
+    method: 'POST',
+    authType: 'bearer',
+    authHeaderName: 'X-API-Key',
+    authToken: '',
+    customHeaders: '',
+    payloadMode: 'rows',
+    timestampKey: 'captured_at',
+    groupsKey: 'records',
+    groupByColumn: '',
+    groupFieldMap: '',
+    itemsKey: 'items',
+    itemFieldMap: '',
+    coerceNumbers: true,
+  };
+}
+
+function stripSecrets(ruleList) {
+  return (ruleList || []).map((r) => ({
+    ...r,
+    filters: (r.filters || []).map((f) =>
+      f.webhook ? { ...f, webhook: { ...f.webhook, authToken: '' } } : f
+    ),
+  }));
+}
+
 function renderRules() {
   const container = document.getElementById('rules-container');
   container.innerHTML = '';
@@ -2284,8 +2676,8 @@ function renderRules() {
     head.className = 'url-head';
 
     head.innerHTML =
-      '<label>URL Name<input data-r="' + rIdx + '" data-k="name" value="' + (rule.name || '').replace(/"/g, '&quot;') + '" /></label>' +
-      '<label>URL Match Pattern (* wildcard)<input data-r="' + rIdx + '" data-k="urlPattern" value="' + (rule.urlPattern || '').replace(/"/g, '&quot;') + '" /></label>' +
+      '<label>URL Name<input data-r="' + rIdx + '" data-k="name" value="' + escAttr(rule.name) + '" /></label>' +
+      '<label>URL Match Pattern (* wildcard)<input data-r="' + rIdx + '" data-k="urlPattern" value="' + escAttr(rule.urlPattern) + '" /></label>' +
       '<div style="display:flex;gap:6px;">' +
         '<button data-act="add-flt" data-r="' + rIdx + '">+ Filter</button>' +
         '<button data-act="export-url" data-r="' + rIdx + '">Export URL</button>' +
@@ -2294,11 +2686,12 @@ function renderRules() {
     card.appendChild(head);
 
     (rule.filters || []).forEach((flt, fIdx) => {
+      const wh = { ...defaultWebhook(), ...(flt.webhook || {}) };
       const box = document.createElement('div');
       box.className = 'flt';
       box.innerHTML =
         '<div class="flt-grid">' +
-          '<label>Filter Name<input data-r="' + rIdx + '" data-f="' + fIdx + '" data-fk="name" value="' + (flt.name || '').replace(/"/g, '&quot;') + '" /></label>' +
+          '<label>Filter Name<input data-r="' + rIdx + '" data-f="' + fIdx + '" data-fk="name" value="' + escAttr(flt.name) + '" /></label>' +
           '<label>Strategy<select data-r="' + rIdx + '" data-f="' + fIdx + '" data-fk="strategy">' +
             '<option value="auto"' + (flt.strategy === 'auto' ? ' selected' : '') + '>Auto-detect</option>' +
             '<option value="network"' + (flt.strategy === 'network' ? ' selected' : '') + '>Network JSON</option>' +
@@ -2312,27 +2705,68 @@ function renderRules() {
             '<option value="jsonl"' + (flt.outputFormat === 'jsonl' ? ' selected' : '') + '>JSONL (.jsonl)</option>' +
           '</select></label>' +
           '<label>' + (flt.strategy === 'network' ? 'Network URL Filter' : 'Row CSS Selector') +
-            '<input data-r="' + rIdx + '" data-f="' + fIdx + '" data-fk="' + (flt.strategy === 'network' ? 'networkUrlFilter' : 'rowSelector') + '" value="' + ((flt.strategy === 'network' ? flt.networkUrlFilter : flt.rowSelector) || '').replace(/"/g, '&quot;') + '" /></label>' +
+            '<input data-r="' + rIdx + '" data-f="' + fIdx + '" data-fk="' + (flt.strategy === 'network' ? 'networkUrlFilter' : 'rowSelector') + '" value="' + escAttr(flt.strategy === 'network' ? flt.networkUrlFilter : flt.rowSelector) + '" /></label>' +
           '<button data-act="del-flt" data-r="' + rIdx + '" data-f="' + fIdx + '" class="danger">Delete</button>' +
         '</div>' +
         '<div class="flt-sub">' +
           '<span class="check"><input type="checkbox" data-r="' + rIdx + '" data-f="' + fIdx + '" data-fk="deduplicateRows"' + (flt.deduplicateRows !== false ? ' checked' : '') + ' /> Dedupe</span>' +
           '<span class="check"><input type="checkbox" data-r="' + rIdx + '" data-f="' + fIdx + '" data-fk="replaceMissingRows"' + (flt.replaceMissingRows !== false ? ' checked' : '') + ' /> Delete missing</span>' +
-          '<label>Key cols (optional)<input data-r="' + rIdx + '" data-f="' + fIdx + '" data-fk="keyColumns" placeholder="auto (non-numeric)" value="' + (flt.keyColumns || '').replace(/"/g, '&quot;') + '" /></label>' +
-          '<label>Sheet tab (optional)<input data-r="' + rIdx + '" data-f="' + fIdx + '" data-fk="sheetName" placeholder="' + (flt.name || 'Sheet1').replace(/"/g, '&quot;') + '" value="' + (flt.sheetName || '').replace(/"/g, '&quot;') + '" /></label>' +
+          '<label>Key cols (optional)<input data-r="' + rIdx + '" data-f="' + fIdx + '" data-fk="keyColumns" placeholder="auto (non-numeric)" value="' + escAttr(flt.keyColumns) + '" /></label>' +
+          '<label>Sheet tab (optional)<input data-r="' + rIdx + '" data-f="' + fIdx + '" data-fk="sheetName" placeholder="' + escAttr(flt.name || 'Sheet1') + '" value="' + escAttr(flt.sheetName) + '" /></label>' +
           '<label>Settle (ms)<input type="number" min="250" max="5000" data-r="' + rIdx + '" data-f="' + fIdx + '" data-fk="settleDelayMs" value="' + (flt.settleDelayMs || 700) + '" /></label>' +
           '<label>CSV Delimiter<select data-r="' + rIdx + '" data-f="' + fIdx + '" data-fk="delimiter">' +
             '<option value=","' + (flt.delimiter !== ';' ? ' selected' : '') + '>Comma (,)</option>' +
             '<option value=";"' + (flt.delimiter === ';' ? ' selected' : '') + '>Semicolon (;)</option>' +
           '</select></label>' +
-        '</div>';
+        '</div>' +
+        '<details class="wh-box"' + (wh.enabled ? ' open' : '') + '>' +
+          '<summary>API Webhook POST' + (wh.enabled ? ' (Enabled)' : '') + '</summary>' +
+          '<div class="wh-grid-2">' +
+            '<span class="check"><input type="checkbox" data-r="' + rIdx + '" data-f="' + fIdx + '" data-wk="enabled"' + (wh.enabled ? ' checked' : '') + ' /> Enable POST to JSON Webhook</span>' +
+            '<label>Method<select data-r="' + rIdx + '" data-f="' + fIdx + '" data-wk="method">' +
+              '<option value="POST"' + (wh.method !== 'PUT' ? ' selected' : '') + '>POST</option>' +
+              '<option value="PUT"' + (wh.method === 'PUT' ? ' selected' : '') + '>PUT</option>' +
+            '</select></label>' +
+          '</div>' +
+          '<div class="wh-grid-2">' +
+            '<label>Endpoint URL<input type="url" data-r="' + rIdx + '" data-f="' + fIdx + '" data-wk="url" placeholder="https://api.example.com/v1/snapshot" value="' + escAttr(wh.url) + '" /></label>' +
+            '<label>Auth<select data-r="' + rIdx + '" data-f="' + fIdx + '" data-wk="authType">' +
+              '<option value="bearer"' + (wh.authType === 'bearer' ? ' selected' : '') + '>Bearer token</option>' +
+              '<option value="header"' + (wh.authType === 'header' ? ' selected' : '') + '>Custom header</option>' +
+              '<option value="none"' + (wh.authType === 'none' ? ' selected' : '') + '>None</option>' +
+            '</select></label>' +
+          '</div>' +
+          '<div class="wh-grid-2">' +
+            '<label>Auth Header (if custom)<input data-r="' + rIdx + '" data-f="' + fIdx + '" data-wk="authHeaderName" placeholder="X-API-Key" value="' + escAttr(wh.authHeaderName) + '" /></label>' +
+            '<label>API Token / Key<input type="password" autocomplete="off" data-r="' + rIdx + '" data-f="' + fIdx + '" data-wk="authToken" placeholder="Stored locally only" value="' + escAttr(wh.authToken) + '" /></label>' +
+          '</div>' +
+          '<div class="wh-grid">' +
+            '<label>Payload shape<select data-r="' + rIdx + '" data-f="' + fIdx + '" data-wk="payloadMode">' +
+              '<option value="rows"' + (wh.payloadMode !== 'grouped' ? ' selected' : '') + '>Flat rows</option>' +
+              '<option value="grouped"' + (wh.payloadMode === 'grouped' ? ' selected' : '') + '>Grouped snapshot</option>' +
+            '</select></label>' +
+            '<label>Timestamp key<input data-r="' + rIdx + '" data-f="' + fIdx + '" data-wk="timestampKey" placeholder="captured_at" value="' + escAttr(wh.timestampKey) + '" /></label>' +
+            '<label>Top-level array key<input data-r="' + rIdx + '" data-f="' + fIdx + '" data-wk="groupsKey" placeholder="' + (wh.payloadMode === 'grouped' ? 'groups' : 'records') + '" value="' + escAttr(wh.groupsKey) + '" /></label>' +
+          '</div>' +
+          '<div class="wh-grid-2">' +
+            '<label>Group-by column (grouped mode)<input data-r="' + rIdx + '" data-f="' + fIdx + '" data-wk="groupByColumn" placeholder="location" value="' + escAttr(wh.groupByColumn) + '" /></label>' +
+            '<label>Items array key (grouped mode)<input data-r="' + rIdx + '" data-f="' + fIdx + '" data-wk="itemsKey" placeholder="items" value="' + escAttr(wh.itemsKey) + '" /></label>' +
+            '<label>Group fields (json_key=column)<textarea rows="2" data-r="' + rIdx + '" data-f="' + fIdx + '" data-wk="groupFieldMap">' + escAttr(wh.groupFieldMap) + '</textarea></label>' +
+            '<label>Item fields (json_key=column)<textarea rows="2" data-r="' + rIdx + '" data-f="' + fIdx + '" data-wk="itemFieldMap">' + escAttr(wh.itemFieldMap) + '</textarea></label>' +
+          '</div>' +
+          '<div class="wh-grid-2">' +
+            '<span class="check"><input type="checkbox" data-r="' + rIdx + '" data-f="' + fIdx + '" data-wk="coerceNumbers"' + (wh.coerceNumbers !== false ? ' checked' : '') + ' /> Convert numeric strings to numbers</span>' +
+            '<label>Extra headers (Header: value lines)<textarea rows="2" data-r="' + rIdx + '" data-f="' + fIdx + '" data-wk="customHeaders">' + escAttr(wh.customHeaders) + '</textarea></label>' +
+          '</div>' +
+          '<p class="wh-note">Tokens are omitted when exporting JSON rules and never leave local extension storage except in the Authorization header.</p>' +
+        '</details>';
       card.appendChild(box);
     });
 
     container.appendChild(card);
   });
 
-  container.querySelectorAll('input, select').forEach((el) => {
+  container.querySelectorAll('input, select, textarea').forEach((el) => {
     el.addEventListener('change', (e) => {
       const t = e.target;
       const rIdx = Number(t.dataset.r);
@@ -2343,6 +2777,12 @@ function renderRules() {
         const key = t.dataset.fk;
         rules[rIdx].filters[fIdx][key] = t.type === 'checkbox' ? t.checked : key === 'settleDelayMs' ? Number(t.value) || 700 : t.value;
         if (key === 'strategy') renderRules();
+      } else if (fIdx !== null && t.dataset.wk) {
+        const wkey = t.dataset.wk;
+        const flt = rules[rIdx].filters[fIdx];
+        if (!flt.webhook) flt.webhook = defaultWebhook();
+        flt.webhook[wkey] = t.type === 'checkbox' ? t.checked : t.value;
+        if (wkey === 'enabled' || wkey === 'payloadMode') renderRules();
       }
     });
   });
@@ -2371,6 +2811,7 @@ function renderRules() {
           keyColumns: '',
           replaceMissingRows: true,
           settleDelayMs: 700,
+          webhook: defaultWebhook(),
         });
         renderRules();
       } else if (act === 'del-flt') {
@@ -2378,7 +2819,7 @@ function renderRules() {
         renderRules();
       } else if (act === 'export-url') {
         downloadJson(
-          { schemaVersion: 1, exportedAt: new Date().toISOString(), scope: 'single-url', urls: [rules[rIdx]] },
+          { schemaVersion: 1, exportedAt: new Date().toISOString(), scope: 'single-url', urls: stripSecrets([rules[rIdx]]) },
           'pagerelay-url-' + slug(rules[rIdx].name) + '.json'
         );
       }
@@ -2455,7 +2896,7 @@ document.getElementById('add-url').addEventListener('click', () => {
 
 document.getElementById('export-all').addEventListener('click', () => {
   downloadJson(
-    { schemaVersion: 1, exportedAt: new Date().toISOString(), scope: 'all', urls: rules },
+    { schemaVersion: 1, exportedAt: new Date().toISOString(), scope: 'all', urls: stripSecrets(rules) },
     'pagerelay-rules-all.json'
   );
 });
@@ -2485,6 +2926,18 @@ document.getElementById('save-all').addEventListener('click', async () => {
     if (/\\/dev(\\?|$)/i.test(googleSheetsWebhookUrl)) {
       showNotice('Use the production /exec Web App URL instead of /dev.', true);
       return;
+    }
+  }
+
+  for (const r of rules) {
+    for (const f of r.filters || []) {
+      if (f.webhook && f.webhook.enabled) {
+        const wurl = String(f.webhook.url || '').trim();
+        if (!/^https:\\/\\//i.test(wurl)) {
+          showNotice('Filter "' + (f.name || 'Filter') + '": Webhook URL must start with https://.', true);
+          return;
+        }
+      }
     }
   }
 

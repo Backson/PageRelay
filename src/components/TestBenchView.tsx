@@ -2,14 +2,19 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { Archive, Check, Copy, Play, Plus, Search, Timer, Trash2 } from 'lucide-react';
 import type { ExtensionConfig, ScrapeResult, SessionEntry } from '../types';
 import { SAMPLE_PRESETS, runScraperOnInput } from '../lib/scraperEngine';
-import { formatRecordsForFilter, getFormatExtension } from '../lib/ruleUtils';
+import {
+  buildWebhookPayload,
+  formatRecordsForFilter,
+  getFormatExtension,
+  prepareRecordsForExport,
+} from '../lib/ruleUtils';
 import { downloadSampleSessionZip } from '../lib/zipBuilder';
 
 interface TestBenchViewProps {
   config: ExtensionConfig;
 }
 
-type OutputMode = 'table' | 'formatted';
+type OutputMode = 'table' | 'formatted' | 'webhook';
 
 export function TestBenchView({ config }: TestBenchViewProps) {
   const flatFilters = useMemo(
@@ -73,10 +78,25 @@ export function TestBenchView({ config }: TestBenchViewProps) {
     setResult(runWithBinding(rawInput));
   }, [activeBinding, config.maxSessionRows]);
 
+  const webhookEnabled = Boolean(activeBinding?.filter.webhook?.enabled);
+  const activeOutputMode: OutputMode =
+    outputMode === 'webhook' && !webhookEnabled ? 'table' : outputMode;
+
   const formattedOutput = useMemo(() => {
     if (!activeBinding) return result.csv.replace(/^\uFEFF/, '');
+    if (activeOutputMode === 'webhook' && activeBinding.filter.webhook) {
+      const prepared = prepareRecordsForExport(result.rows, {
+        deduplicateRows: activeBinding.filter.deduplicateRows,
+        keyColumns: activeBinding.filter.keyColumns,
+      });
+      return JSON.stringify(
+        buildWebhookPayload(prepared, activeBinding.filter.webhook),
+        null,
+        2
+      );
+    }
     return formatRecordsForFilter(result.rows, activeBinding.filter).replace(/^\uFEFF/, '');
-  }, [result.rows, result.csv, activeBinding]);
+  }, [result.rows, result.csv, activeBinding, activeOutputMode]);
 
   const sessionTreeSummary = useMemo(() => {
     const urls = new Map<string, { name: string; filters: Map<string, { name: string; format: string; count: number }> }>();
@@ -491,7 +511,7 @@ export function TestBenchView({ config }: TestBenchViewProps) {
                   type="button"
                   onClick={() => setOutputMode('table')}
                   className={`rounded-md px-2.5 py-1 text-xs font-semibold transition-colors ${
-                    outputMode === 'table'
+                    activeOutputMode === 'table'
                       ? 'bg-white text-slate-900 shadow-sm'
                       : 'text-slate-600 hover:text-slate-900'
                   }`}
@@ -502,13 +522,26 @@ export function TestBenchView({ config }: TestBenchViewProps) {
                   type="button"
                   onClick={() => setOutputMode('formatted')}
                   className={`rounded-md px-2.5 py-1 text-xs font-semibold uppercase transition-colors ${
-                    outputMode === 'formatted'
+                    activeOutputMode === 'formatted'
                       ? 'bg-white text-slate-900 shadow-sm'
                       : 'text-slate-600 hover:text-slate-900'
                   }`}
                 >
                   {activeBinding?.filter.outputFormat ?? 'csv'}
                 </button>
+                {webhookEnabled && (
+                  <button
+                    type="button"
+                    onClick={() => setOutputMode('webhook')}
+                    className={`rounded-md px-2.5 py-1 text-xs font-semibold transition-colors ${
+                      activeOutputMode === 'webhook'
+                        ? 'bg-white text-slate-900 shadow-sm'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    Webhook JSON
+                  </button>
+                )}
               </div>
 
               <button
@@ -533,7 +566,7 @@ export function TestBenchView({ config }: TestBenchViewProps) {
             </div>
           )}
 
-          {outputMode === 'table' ? (
+          {activeOutputMode === 'table' ? (
             <div className="overflow-hidden rounded-xl border border-slate-200 bg-white">
               <div className="flex items-center gap-2 border-b border-slate-100 px-3 py-2">
                 <Search className="h-3.5 w-3.5 text-slate-400" aria-hidden="true" />

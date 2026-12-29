@@ -3,10 +3,14 @@ import type {
   CsvDelimiter,
   FieldAttribute,
   FieldScope,
+  FilterWebhookConfig,
   OutputFormat,
   RulesExportBundle,
   ScrapeStrategy,
   UrlRule,
+  WebhookAuthType,
+  WebhookMethod,
+  WebhookPayloadMode,
 } from '../types';
 import { createId } from '../types';
 import { toCsv } from './scraperEngine';
@@ -16,6 +20,9 @@ const VALID_FORMATS: OutputFormat[] = ['csv', 'tsv', 'json', 'jsonl'];
 const VALID_DELIMITERS: CsvDelimiter[] = [',', ';'];
 const VALID_ATTRIBUTES: FieldAttribute[] = ['text', 'href', 'src', 'value', 'attr'];
 const VALID_SCOPES: FieldScope[] = ['row', 'page'];
+const VALID_WEBHOOK_METHODS: WebhookMethod[] = ['POST', 'PUT'];
+const VALID_WEBHOOK_AUTH: WebhookAuthType[] = ['none', 'bearer', 'header'];
+const VALID_WEBHOOK_MODES: WebhookPayloadMode[] = ['rows', 'grouped'];
 
 export function slugifySegment(raw: string, fallback = 'item'): string {
   return (
@@ -155,12 +162,176 @@ export function formatRecordsForFilter(
   return toCsv(prepared, cols, delim, bom);
 }
 
+export function parseFieldMap(raw?: string): Array<{ targetKey: string; sourceColumn: string }> {
+  const entries = String(raw || '')
+    .split(/[\n,]+/)
+    .map((part) => part.trim())
+    .filter(Boolean);
+  const result: Array<{ targetKey: string; sourceColumn: string }> = [];
+  for (const entry of entries) {
+    const sepIdx = entry.indexOf('=') >= 0 ? entry.indexOf('=') : entry.indexOf(':');
+    if (sepIdx >= 0) {
+      const targetKey = entry.slice(0, sepIdx).trim();
+      const sourceColumn = entry.slice(sepIdx + 1).trim();
+      if (targetKey && sourceColumn) result.push({ targetKey, sourceColumn });
+    } else {
+      result.push({ targetKey: entry, sourceColumn: entry });
+    }
+  }
+  return result;
+}
+
+export function coerceWebhookValue(raw: unknown, coerceNumbers = true): string | number {
+  const cleaned = stripNumberSeparators(raw);
+  if (!coerceNumbers || cleaned === '') return cleaned;
+  if (/^-?\d+(?:\.\d+)?$/.test(cleaned)) {
+    const num = Number(cleaned);
+    if (Number.isFinite(num) && (cleaned.includes('.') || Number.isSafeInteger(num))) {
+      return num;
+    }
+  }
+  return cleaned;
+}
+
+export function buildWebhookPayload(
+  records: Record<string, string>[],
+  webhook: Partial<FilterWebhookConfig>,
+  options: { capturedAt?: string } = {}
+): Record<string, unknown> | Array<Record<string, unknown>> {
+  const coerce = webhook.coerceNumbers !== false;
+  const timestampKey = String(webhook.timestampKey || '').trim();
+  const capturedAt = options.capturedAt || new Date().toISOString().replace(/\.\d{3}Z$/, 'Z');
+  const mode: WebhookPayloadMode = webhook.payloadMode === 'grouped' ? 'grouped' : 'rows';
+
+  const colSet = new Set<string>();
+  for (const row of records) {
+    for (const key of Object.keys(row || {})) colSet.add(key);
+  }
+  const allCols = Array.from(colSet);
+
+  if (mode === 'rows') {
+    const itemMap = parseFieldMap(webhook.itemFieldMap);
+    const mapped = records.map((row) => {
+      const out: Record<string, unknown> = {};
+      if (itemMap.length > 0) {
+        for (const { targetKey, sourceColumn } of itemMap) {
+          out[targetKey] = coerceWebhookValue(row[sourceColumn], coerce);
+        }
+      } else {
+        for (const col of allCols) {
+          out[col] = coerceWebhookValue(row[col], coerce);
+        }
+      }
+      return out;
+    });
+    const arrayKey = String(webhook.groupsKey || '').trim();
+    if (arrayKey || timestampKey) {
+      const wrapper: Record<string, unknown> = {};
+      if (timestampKey) wrapper[timestampKey] = capturedAt;
+      wrapper[arrayKey || 'rows'] = mapped;
+      return wrapper;
+    }
+    return mapped;
+  }
+
+  const groupMap = parseFieldMap(webhook.groupFieldMap);
+  const groupColsUsed = new Set(groupMap.map((m) => m.sourceColumn.trim().toLowerCase()));
+  const rawGroupBy = String(webhook.groupByColumn || '').trim();
+  const groupByCol =
+    rawGroupBy ||
+    groupMap[0]?.sourceColumn ||
+    '';
+
+  const explicitItemMap = parseFieldMap(webhook.itemFieldMap);
+  const itemMap =
+    explicitItemMap.length > 0
+      ? explicitItemMap
+      : allCols
+          .filter((col) => {
+            const lower = col.trim().toLowerCase();
+            return lower !== groupByCol.trim().toLowerCase() && !groupColsUsed.has(lower);
+          })
+          .map((col) => ({ targetKey: col, sourceColumn: col }));
+
+  const itemsKey = String(webhook.itemsKey || 'items').trim() || 'items';
+  const groupsKey = String(webhook.groupsKey || 'groups').trim() || 'groups';
+
+  const groups = new Map<
+    string,
+    {
+      fields: Record<string, string | number>;
+      items: Array<Record<string, string | number>>;
+    }
+  >();
+
+  for (const row of records) {
+    const rawKey = groupByCol ? String(row[groupByCol] ?? '').trim() : '__default__';
+    const mapKey = rawKey.toLowerCase();
+    let group = groups.get(mapKey);
+    if (!group) {
+      group = { fields: {}, items: [] };
+      groups.set(mapKey, group);
+    }
+    for (const { targetKey, sourceColumn } of groupMap) {
+      const val = coerceWebhookValue(row[sourceColumn], coerce);
+      if (val !== '' || !(targetKey in group.fields)) {
+        group.fields[targetKey] = val;
+      }
+    }
+    if (groupMap.length === 0 && groupByCol) {
+      const val = coerceWebhookValue(row[groupByCol], coerce);
+      if (val !== '' || !('name' in group.fields)) {
+        group.fields.name = val;
+      }
+    }
+    if (itemMap.length > 0) {
+      const itemObj: Record<string, string | number> = {};
+      let hasAnyValue = false;
+      for (const { targetKey, sourceColumn } of itemMap) {
+        const val = coerceWebhookValue(row[sourceColumn], coerce);
+        if (val !== '') hasAnyValue = true;
+        itemObj[targetKey] = val;
+      }
+      if (hasAnyValue) {
+        group.items.push(itemObj);
+      }
+    }
+  }
+
+  const groupList = Array.from(groups.values()).map((g) => ({
+    ...g.fields,
+    [itemsKey]: g.items,
+  }));
+
+  const payload: Record<string, unknown> = {};
+  if (timestampKey) payload[timestampKey] = capturedAt;
+  payload[groupsKey] = groupList;
+  return payload;
+}
+
+function stripSecretsFromUrlRule(rule: UrlRule): UrlRule {
+  return {
+    ...rule,
+    filters: rule.filters.map((flt) =>
+      flt.webhook
+        ? {
+            ...flt,
+            webhook: {
+              ...flt.webhook,
+              authToken: '',
+            },
+          }
+        : flt
+    ),
+  };
+}
+
 export function buildAllRulesExport(urlRules: UrlRule[]): RulesExportBundle {
   return {
     schemaVersion: 1,
     exportedAt: new Date().toISOString(),
     scope: 'all',
-    urls: urlRules,
+    urls: urlRules.map(stripSecretsFromUrlRule),
   };
 }
 
@@ -169,7 +340,7 @@ export function buildSingleUrlExport(urlRule: UrlRule): RulesExportBundle {
     schemaVersion: 1,
     exportedAt: new Date().toISOString(),
     scope: 'single-url',
-    urls: [urlRule],
+    urls: [stripSecretsFromUrlRule(urlRule)],
   };
 }
 
@@ -220,6 +391,38 @@ function sanitizeFilter(raw: unknown): CollectionFilter | null {
     replaceMissingRows: f.replaceMissingRows !== false,
     settleDelayMs: Math.min(5000, Math.max(250, Number(f.settleDelayMs) || 700)),
     sheetName: typeof f.sheetName === 'string' ? f.sheetName : '',
+    webhook: sanitizeWebhook(f.webhook),
+  };
+}
+
+function sanitizeWebhook(raw: unknown): FilterWebhookConfig | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const w = raw as Record<string, unknown>;
+  const method = VALID_WEBHOOK_METHODS.includes(w.method as WebhookMethod)
+    ? (w.method as WebhookMethod)
+    : 'POST';
+  const authType = VALID_WEBHOOK_AUTH.includes(w.authType as WebhookAuthType)
+    ? (w.authType as WebhookAuthType)
+    : 'bearer';
+  const payloadMode = VALID_WEBHOOK_MODES.includes(w.payloadMode as WebhookPayloadMode)
+    ? (w.payloadMode as WebhookPayloadMode)
+    : 'rows';
+  return {
+    enabled: Boolean(w.enabled),
+    url: typeof w.url === 'string' ? w.url.trim() : '',
+    method,
+    authType,
+    authHeaderName: typeof w.authHeaderName === 'string' ? w.authHeaderName.trim() : 'X-API-Key',
+    authToken: typeof w.authToken === 'string' ? w.authToken : '',
+    customHeaders: typeof w.customHeaders === 'string' ? w.customHeaders : '',
+    payloadMode,
+    timestampKey: typeof w.timestampKey === 'string' ? w.timestampKey : 'captured_at',
+    groupsKey: typeof w.groupsKey === 'string' ? w.groupsKey : payloadMode === 'grouped' ? 'groups' : 'records',
+    groupByColumn: typeof w.groupByColumn === 'string' ? w.groupByColumn : '',
+    groupFieldMap: typeof w.groupFieldMap === 'string' ? w.groupFieldMap : '',
+    itemsKey: typeof w.itemsKey === 'string' ? w.itemsKey : 'items',
+    itemFieldMap: typeof w.itemFieldMap === 'string' ? w.itemFieldMap : '',
+    coerceNumbers: w.coerceNumbers !== false,
   };
 }
 
