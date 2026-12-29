@@ -1072,10 +1072,47 @@ export function ConfigureView({
                                         webhook: { ...wh, ...patch },
                                       });
                                     const trimmedUrl = wh.url.trim();
-                                    const urlWarning =
-                                      trimmedUrl && !/^https:\/\//i.test(trimmedUrl)
-                                        ? 'Endpoint URL must start with https://.'
+                                    let urlWarning = '';
+                                    if (trimmedUrl) {
+                                      try {
+                                        const parsed = new URL(trimmedUrl);
+                                        if (parsed.protocol !== 'https:') {
+                                          urlWarning = 'Endpoint URL must start with https://.';
+                                        }
+                                      } catch {
+                                        urlWarning = 'Enter a valid https:// endpoint URL.';
+                                      }
+                                    }
+                                    const headerNameWarning =
+                                      wh.authType === 'header' &&
+                                      wh.authHeaderName &&
+                                      !/^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/.test(
+                                        wh.authHeaderName.trim()
+                                      )
+                                        ? 'Auth header name contains invalid characters.'
                                         : '';
+                                    const bearerPrefixNotice =
+                                      wh.authType === 'bearer' &&
+                                      /^Bearer\s+/i.test((wh.authToken ?? '').trim())
+                                        ? 'Leading "Bearer " prefix is stripped automatically.'
+                                        : '';
+                                    const badHeaderLine = (wh.customHeaders ?? '')
+                                      .split(/\r?\n/)
+                                      .find((line) => {
+                                        const t = line.trim();
+                                        if (!t) return false;
+                                        const idx = t.indexOf(':');
+                                        return (
+                                          idx <= 0 ||
+                                          !t.slice(idx + 1).trim() ||
+                                          !/^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/.test(
+                                            t.slice(0, idx).trim()
+                                          )
+                                        );
+                                      });
+                                    const customHeaderWarning = badHeaderLine
+                                      ? `Invalid header line "${badHeaderLine.trim().slice(0, 40)}" — use "Header-Name: value".`
+                                      : '';
 
                                     return (
                                       <div className="mt-3 space-y-2.5 text-xs">
@@ -1177,6 +1214,16 @@ export function ConfigureView({
                                             </label>
                                           )}
                                         </div>
+                                        {headerNameWarning && (
+                                          <p className="text-[11px] font-medium text-amber-800">
+                                            {headerNameWarning}
+                                          </p>
+                                        )}
+                                        {bearerPrefixNotice && (
+                                          <p className="text-[11px] text-slate-600">
+                                            {bearerPrefixNotice}
+                                          </p>
+                                        )}
                                         {wh.authType !== 'none' && (
                                           <p className="text-[11px] text-slate-500">
                                             Tokens are omitted when exporting JSON rules and kept
@@ -1326,7 +1373,7 @@ export function ConfigureView({
                                           </label>
                                         )}
 
-                                        <div className="flex flex-wrap items-center justify-between gap-3">
+                                        <div className="flex flex-wrap items-center gap-x-5 gap-y-2">
                                           <label className="inline-flex cursor-pointer items-center gap-1.5 text-[11px] text-slate-700">
                                             <input
                                               type="checkbox"
@@ -1338,6 +1385,31 @@ export function ConfigureView({
                                             />
                                             Convert numeric strings to JSON numbers
                                           </label>
+                                          <label className="inline-flex cursor-pointer items-center gap-1.5 text-[11px] text-slate-700">
+                                            <input
+                                              type="checkbox"
+                                              checked={Boolean(wh.aggregateItems)}
+                                              onChange={(e) =>
+                                                patchWebhook({ aggregateItems: e.target.checked })
+                                              }
+                                              className="h-3.5 w-3.5 rounded border-slate-300 text-blue-700"
+                                            />
+                                            Sum duplicate items (merge numeric fields)
+                                          </label>
+                                          {wh.aggregateItems && (
+                                            <label className="inline-flex items-center gap-1.5 text-[11px] text-slate-700">
+                                              <span>Item key fields</span>
+                                              <input
+                                                type="text"
+                                                value={wh.itemKeyFields ?? ''}
+                                                onChange={(e) =>
+                                                  patchWebhook({ itemKeyFields: e.target.value })
+                                                }
+                                                placeholder="auto (non-numeric, e.g. name)"
+                                                className="w-44 rounded border border-slate-300 bg-white px-2 py-1 font-mono text-[11px] text-slate-900 focus:border-blue-600 focus:outline-none"
+                                              />
+                                            </label>
+                                          )}
                                         </div>
 
                                         <label className="block">
@@ -1354,6 +1426,11 @@ export function ConfigureView({
                                             className="w-full resize-y rounded-md border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-[11px] text-slate-900 focus:border-blue-600 focus:outline-none"
                                           />
                                         </label>
+                                        {customHeaderWarning && (
+                                          <p className="text-[11px] font-medium text-amber-800">
+                                            {customHeaderWarning}
+                                          </p>
+                                        )}
                                       </div>
                                     );
                                   })()}

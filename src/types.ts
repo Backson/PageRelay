@@ -34,6 +34,8 @@ export interface FilterWebhookConfig {
   itemsKey?: string;
   itemFieldMap?: string;
   coerceNumbers?: boolean;
+  aggregateItems?: boolean;
+  itemKeyFields?: string;
 }
 
 export interface FieldMapping {
@@ -158,6 +160,8 @@ export function createDefaultWebhookConfig(
     itemsKey: 'items',
     itemFieldMap: '',
     coerceNumbers: true,
+    aggregateItems: false,
+    itemKeyFields: '',
     ...overrides,
   };
 }

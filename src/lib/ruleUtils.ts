@@ -193,12 +193,105 @@ export function coerceWebhookValue(raw: unknown, coerceNumbers = true): string |
   return cleaned;
 }
 
+function aggregateWebhookItems(
+  items: Array<Record<string, string | number>>,
+  itemKeyFields?: string
+): Array<Record<string, string | number>> {
+  if (items.length <= 1) return items;
+
+  const keySet = new Set<string>();
+  for (const item of items) {
+    for (const k of Object.keys(item)) keySet.add(k);
+  }
+  const allKeys = Array.from(keySet);
+
+  const numericKeys = new Set<string>();
+  for (const key of allKeys) {
+    let sawValue = false;
+    let allNumeric = true;
+    for (const item of items) {
+      const val = item[key];
+      if (val === '' || val === undefined || val === null) continue;
+      sawValue = true;
+      if (typeof val === 'number' && Number.isFinite(val)) continue;
+      if (typeof val === 'string' && /^-?\d+(?:\.\d+)?$/.test(val.trim())) continue;
+      allNumeric = false;
+      break;
+    }
+    if (sawValue && allNumeric) numericKeys.add(key);
+  }
+
+  const requestedKeys = String(itemKeyFields || '')
+    .split(',')
+    .map((s) => s.trim().toLowerCase())
+    .filter(Boolean);
+
+  const keyFields =
+    requestedKeys.length > 0
+      ? allKeys.filter((k) => requestedKeys.includes(k.trim().toLowerCase()))
+      : allKeys.filter((k) => !numericKeys.has(k));
+
+  if (keyFields.length === 0) return items;
+
+  const sumKeys = allKeys.filter(
+    (k) => numericKeys.has(k) && !keyFields.includes(k)
+  );
+  if (sumKeys.length === 0) {
+    const deduped = new Map<string, Record<string, string | number>>();
+    for (const item of items) {
+      const sig = keyFields
+        .map((k) => String(item[k] ?? '').trim().toLowerCase())
+        .join('\u0000');
+      deduped.set(sig, { ...item });
+    }
+    return Array.from(deduped.values());
+  }
+
+  const toNum = (v: unknown): number => {
+    if (typeof v === 'number' && Number.isFinite(v)) return v;
+    const n = Number(String(v ?? '').trim());
+    return Number.isFinite(n) ? n : 0;
+  };
+
+  const merged = new Map<string, Record<string, string | number>>();
+  for (const item of items) {
+    const sig = keyFields
+      .map((k) => String(item[k] ?? '').trim().toLowerCase())
+      .join('\u0000');
+    const existing = merged.get(sig);
+    if (!existing) {
+      const copy: Record<string, string | number> = { ...item };
+      for (const sk of sumKeys) {
+        copy[sk] = toNum(item[sk]);
+      }
+      merged.set(sig, copy);
+      continue;
+    }
+    for (const sk of sumKeys) {
+      const a = toNum(existing[sk]);
+      const b = toNum(item[sk]);
+      existing[sk] = Number.isInteger(a) && Number.isInteger(b)
+        ? a + b
+        : Number((a + b).toFixed(10));
+    }
+    for (const k of allKeys) {
+      if (sumKeys.includes(k)) continue;
+      if ((existing[k] === '' || existing[k] === undefined) && item[k] !== '' && item[k] !== undefined) {
+        existing[k] = item[k];
+      }
+    }
+  }
+
+  return Array.from(merged.values());
+}
+
 export function buildWebhookPayload(
   records: Record<string, string>[],
   webhook: Partial<FilterWebhookConfig>,
   options: { capturedAt?: string } = {}
 ): Record<string, unknown> | Array<Record<string, unknown>> {
   const coerce = webhook.coerceNumbers !== false;
+  const shouldAggregate = Boolean(webhook.aggregateItems);
   const timestampKey = String(webhook.timestampKey || '').trim();
   const capturedAt = options.capturedAt || new Date().toISOString().replace(/\.\d{3}Z$/, 'Z');
   const mode: WebhookPayloadMode = webhook.payloadMode === 'grouped' ? 'grouped' : 'rows';
@@ -211,8 +304,8 @@ export function buildWebhookPayload(
 
   if (mode === 'rows') {
     const itemMap = parseFieldMap(webhook.itemFieldMap);
-    const mapped = records.map((row) => {
-      const out: Record<string, unknown> = {};
+    const rawMapped = records.map((row) => {
+      const out: Record<string, string | number> = {};
       if (itemMap.length > 0) {
         for (const { targetKey, sourceColumn } of itemMap) {
           out[targetKey] = coerceWebhookValue(row[sourceColumn], coerce);
@@ -224,6 +317,9 @@ export function buildWebhookPayload(
       }
       return out;
     });
+    const mapped = shouldAggregate
+      ? aggregateWebhookItems(rawMapped, webhook.itemKeyFields)
+      : rawMapped;
     const arrayKey = String(webhook.groupsKey || '').trim();
     if (arrayKey || timestampKey) {
       const wrapper: Record<string, unknown> = {};
@@ -300,7 +396,9 @@ export function buildWebhookPayload(
 
   const groupList = Array.from(groups.values()).map((g) => ({
     ...g.fields,
-    [itemsKey]: g.items,
+    [itemsKey]: shouldAggregate
+      ? aggregateWebhookItems(g.items, webhook.itemKeyFields)
+      : g.items,
   }));
 
   const payload: Record<string, unknown> = {};
@@ -423,6 +521,8 @@ function sanitizeWebhook(raw: unknown): FilterWebhookConfig | undefined {
     itemsKey: typeof w.itemsKey === 'string' ? w.itemsKey : 'items',
     itemFieldMap: typeof w.itemFieldMap === 'string' ? w.itemFieldMap : '',
     coerceNumbers: w.coerceNumbers !== false,
+    aggregateItems: Boolean(w.aggregateItems),
+    itemKeyFields: typeof w.itemKeyFields === 'string' ? w.itemKeyFields : '',
   };
 }
 

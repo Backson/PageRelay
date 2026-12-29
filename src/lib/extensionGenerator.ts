@@ -1660,8 +1660,94 @@ function coerceWebhookValue(raw, coerceNumbers) {
   return cleaned;
 }
 
+function aggregateWebhookItems(items, itemKeyFields) {
+  if (!Array.isArray(items) || items.length <= 1) return items;
+
+  const keySet = new Set();
+  for (const item of items) {
+    for (const k of Object.keys(item)) keySet.add(k);
+  }
+  const allKeys = Array.from(keySet);
+
+  const numericKeys = new Set();
+  for (const key of allKeys) {
+    let sawValue = false;
+    let allNumeric = true;
+    for (const item of items) {
+      const val = item[key];
+      if (val === '' || val === undefined || val === null) continue;
+      sawValue = true;
+      if (typeof val === 'number' && Number.isFinite(val)) continue;
+      if (typeof val === 'string' && /^-?\\d+(?:\\.\\d+)?$/.test(val.trim())) continue;
+      allNumeric = false;
+      break;
+    }
+    if (sawValue && allNumeric) numericKeys.add(key);
+  }
+
+  const requestedKeys = String(itemKeyFields || '')
+    .split(',')
+    .map((s) => s.trim().toLowerCase())
+    .filter(Boolean);
+
+  const keyFields =
+    requestedKeys.length > 0
+      ? allKeys.filter((k) => requestedKeys.includes(k.trim().toLowerCase()))
+      : allKeys.filter((k) => !numericKeys.has(k));
+
+  if (keyFields.length === 0) return items;
+
+  const sumKeys = allKeys.filter((k) => numericKeys.has(k) && !keyFields.includes(k));
+  if (sumKeys.length === 0) {
+    const deduped = new Map();
+    for (const item of items) {
+      const sig = keyFields
+        .map((k) => String(item[k] == null ? '' : item[k]).trim().toLowerCase())
+        .join('\\u0000');
+      deduped.set(sig, { ...item });
+    }
+    return Array.from(deduped.values());
+  }
+
+  const toNum = (v) => {
+    if (typeof v === 'number' && Number.isFinite(v)) return v;
+    const n = Number(String(v == null ? '' : v).trim());
+    return Number.isFinite(n) ? n : 0;
+  };
+
+  const merged = new Map();
+  for (const item of items) {
+    const sig = keyFields
+      .map((k) => String(item[k] == null ? '' : item[k]).trim().toLowerCase())
+      .join('\\u0000');
+    const existing = merged.get(sig);
+    if (!existing) {
+      const copy = { ...item };
+      for (const sk of sumKeys) copy[sk] = toNum(item[sk]);
+      merged.set(sig, copy);
+      continue;
+    }
+    for (const sk of sumKeys) {
+      const a = toNum(existing[sk]);
+      const b = toNum(item[sk]);
+      existing[sk] = Number.isInteger(a) && Number.isInteger(b)
+        ? a + b
+        : Number((a + b).toFixed(10));
+    }
+    for (const k of allKeys) {
+      if (sumKeys.includes(k)) continue;
+      if ((existing[k] === '' || existing[k] === undefined) && item[k] !== '' && item[k] !== undefined) {
+        existing[k] = item[k];
+      }
+    }
+  }
+
+  return Array.from(merged.values());
+}
+
 function buildWebhookPayload(records, webhook) {
   const coerce = webhook.coerceNumbers !== false;
+  const shouldAggregate = Boolean(webhook.aggregateItems);
   const timestampKey = String(webhook.timestampKey || '').trim();
   const capturedAt = new Date().toISOString().replace(/\\.\\d{3}Z$/, 'Z');
   const mode = webhook.payloadMode === 'grouped' ? 'grouped' : 'rows';
@@ -1674,7 +1760,7 @@ function buildWebhookPayload(records, webhook) {
 
   if (mode === 'rows') {
     const itemMap = parseFieldMap(webhook.itemFieldMap);
-    const mapped = records.map((row) => {
+    const rawMapped = records.map((row) => {
       const out = {};
       if (itemMap.length > 0) {
         for (const pair of itemMap) {
@@ -1687,6 +1773,9 @@ function buildWebhookPayload(records, webhook) {
       }
       return out;
     });
+    const mapped = shouldAggregate
+      ? aggregateWebhookItems(rawMapped, webhook.itemKeyFields)
+      : rawMapped;
     const arrayKey = String(webhook.groupsKey || '').trim();
     if (arrayKey || timestampKey) {
       const wrapper = {};
@@ -1750,7 +1839,9 @@ function buildWebhookPayload(records, webhook) {
 
   const groupList = Array.from(groups.values()).map((g) => ({
     ...g.fields,
-    [itemsKey]: g.items,
+    [itemsKey]: shouldAggregate
+      ? aggregateWebhookItems(g.items, webhook.itemKeyFields)
+      : g.items,
   }));
 
   const payload = {};
@@ -1759,19 +1850,76 @@ function buildWebhookPayload(records, webhook) {
   return payload;
 }
 
+function isValidHttpHeaderName(name) {
+  return /^[!#$%&'*+\\-.^_\\x60|~0-9A-Za-z]+$/.test(String(name || ''));
+}
+
 function parseCustomHeaders(raw) {
   const headers = {};
   const lines = String(raw || '').split(/\\r?\\n/);
-  for (const line of lines) {
-    const trimmed = line.trim();
+  for (let i = 0; i < lines.length; i += 1) {
+    const trimmed = lines[i].trim();
     if (!trimmed) continue;
     const idx = trimmed.indexOf(':');
-    if (idx <= 0) continue;
+    if (idx <= 0) {
+      return {
+        headers,
+        error: 'Invalid extra header on line ' + (i + 1) + ' ("' + trimmed.slice(0, 60) + '"). Use "Header-Name: value".',
+      };
+    }
     const name = trimmed.slice(0, idx).trim();
     const val = trimmed.slice(idx + 1).trim();
-    if (name && val) headers[name] = val;
+    if (!isValidHttpHeaderName(name)) {
+      return {
+        headers,
+        error: 'Invalid header name "' + name.slice(0, 40) + '" on line ' + (i + 1) + '.',
+      };
+    }
+    if (!val) {
+      return {
+        headers,
+        error: 'Empty value for header "' + name + '" on line ' + (i + 1) + '.',
+      };
+    }
+    headers[name] = val;
   }
-  return headers;
+  return { headers, error: null };
+}
+
+function formatWebhookHttpError(status, text) {
+  let detail = '';
+  if (text) {
+    try {
+      const parsed = JSON.parse(text);
+      const rawDetail =
+        (parsed && (parsed.error || parsed.message || parsed.detail)) || '';
+      if (typeof rawDetail === 'string') {
+        detail = rawDetail.trim();
+      } else if (rawDetail) {
+        detail = JSON.stringify(rawDetail);
+      }
+    } catch (_) {
+      detail = text.replace(/<[^>]+>/g, ' ').replace(/\\s+/g, ' ').trim();
+    }
+  }
+  detail = String(detail || '').slice(0, 220);
+
+  let hint = '';
+  if (status === 401 || status === 403) {
+    hint = ' (check your API token and auth header)';
+  } else if (status === 404) {
+    hint = ' (endpoint not found — verify the URL path)';
+  } else if (status === 405) {
+    hint = ' (HTTP method not allowed — try POST or PUT)';
+  } else if (status === 400 || status === 422) {
+    hint = ' (server rejected payload — check field names and types)';
+  } else if (status === 429) {
+    hint = ' (rate limited — wait a moment and try again)';
+  } else if (status >= 500) {
+    hint = ' (server error on the API host)';
+  }
+
+  return 'HTTP ' + status + (detail ? ' — ' + detail : '') + hint;
 }
 
 async function getRulesList() {
@@ -1813,7 +1961,18 @@ async function postToWebhooks() {
     const label = target.urlRuleName + ' / ' + target.filterName;
     const wh = target.webhook || {};
     const url = String(wh.url || '').trim();
-    if (!/^https:\\/\\//i.test(url)) {
+    if (!url) {
+      errors.push(label + ': Endpoint URL is empty. Set it in Rules (Options).');
+      continue;
+    }
+    let parsedUrl = null;
+    try {
+      parsedUrl = new URL(url);
+    } catch (_) {
+      errors.push(label + ': Invalid endpoint URL ("' + url.slice(0, 80) + '").');
+      continue;
+    }
+    if (parsedUrl.protocol !== 'https:') {
       errors.push(label + ': Endpoint URL must start with https://.');
       continue;
     }
@@ -1824,52 +1983,126 @@ async function postToWebhooks() {
       continue;
     }
 
-    const { records } = prepareFilterRecords(fltBucket);
+    const { records, cols } = prepareFilterRecords(fltBucket);
     if (records.length === 0) continue;
 
     const authType = wh.authType || 'bearer';
-    const token = String(wh.authToken || '').trim();
+    const rawToken = String(wh.authToken || '').trim();
+    const token =
+      authType === 'bearer' ? rawToken.replace(/^Bearer\\s+/i, '').trim() : rawToken;
     if (authType !== 'none' && !token) {
       errors.push(label + ': Missing API token. Set it in Rules (Options).');
       continue;
     }
 
+    const parsedHeaders = parseCustomHeaders(wh.customHeaders);
+    if (parsedHeaders.error) {
+      errors.push(label + ': ' + parsedHeaders.error);
+      continue;
+    }
+
     const headers = {
-      ...parseCustomHeaders(wh.customHeaders),
+      ...parsedHeaders.headers,
       'Content-Type': 'application/json',
     };
     if (authType === 'bearer') {
       headers.Authorization = 'Bearer ' + token;
     } else if (authType === 'header') {
       const headerName = String(wh.authHeaderName || 'X-API-Key').trim() || 'X-API-Key';
+      if (!isValidHttpHeaderName(headerName)) {
+        errors.push(label + ': Invalid auth header name "' + headerName.slice(0, 40) + '".');
+        continue;
+      }
       headers[headerName] = token;
     }
 
-    const payload = buildWebhookPayload(records, wh);
+    if (wh.payloadMode === 'grouped') {
+      const groupByCol = String(wh.groupByColumn || '').trim();
+      const lowerCols = cols.map((c) => c.trim().toLowerCase());
+      if (groupByCol && !lowerCols.includes(groupByCol.toLowerCase())) {
+        errors.push(
+          label +
+            ': Group-by column "' +
+            groupByCol +
+            '" was not found in extracted columns (' +
+            (cols.join(', ') || 'none') +
+            ').'
+        );
+        continue;
+      }
+    }
+
+    let bodyJson = '';
+    let payload = null;
+    try {
+      payload = buildWebhookPayload(records, wh);
+      if (
+        wh.payloadMode === 'grouped' &&
+        payload &&
+        typeof payload === 'object' &&
+        !Array.isArray(payload)
+      ) {
+        const gKey = String(wh.groupsKey || 'groups').trim() || 'groups';
+        if (Array.isArray(payload[gKey]) && payload[gKey].length === 0) {
+          errors.push(label + ': Grouped payload produced 0 groups. Check Group-by column and field mappings.');
+          continue;
+        }
+      }
+      bodyJson = JSON.stringify(payload);
+    } catch (err) {
+      errors.push(label + ': Failed to build JSON payload — ' + ((err && err.message) || String(err)));
+      continue;
+    }
+
     const method = wh.method === 'PUT' ? 'PUT' : 'POST';
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const timeoutId = controller ? setTimeout(() => controller.abort(), 20000) : null;
 
     try {
       const res = await fetch(url, {
         method,
         headers,
         credentials: 'omit',
-        body: JSON.stringify(payload),
+        body: bodyJson,
+        signal: controller ? controller.signal : undefined,
       });
-      const text = String(await res.text() || '').trim();
+      if (timeoutId) clearTimeout(timeoutId);
+
+      const contentType = String(res.headers.get('content-type') || '').toLowerCase();
+      const text = String((await res.text()) || '').trim();
       if (!res.ok) {
-        const snippet = text.replace(/<[^>]+>/g, ' ').replace(/\\s+/g, ' ').trim().slice(0, 180);
-        errors.push(label + ': HTTP ' + res.status + (snippet ? ' — ' + snippet : ''));
+        errors.push(label + ': ' + formatWebhookHttpError(res.status, text));
         continue;
       }
-      results.push({ filterName: target.filterName, urlRuleName: target.urlRuleName, rows: records.length, status: res.status });
+      if (
+        res.status !== 204 &&
+        text &&
+        (contentType.includes('text/html') || /^<!doctype html|^<html/i.test(text))
+      ) {
+        errors.push(
+          label +
+            ': Server returned HTML instead of a JSON API response (HTTP ' +
+            res.status +
+            '). Check the endpoint URL or authentication redirect.'
+        );
+        continue;
+      }
+      results.push({
+        filterName: target.filterName,
+        urlRuleName: target.urlRuleName,
+        rows: records.length,
+        status: res.status,
+      });
     } catch (err) {
+      if (timeoutId) clearTimeout(timeoutId);
+      const isTimeout = err && err.name === 'AbortError';
       const rawMsg = (err && err.message) || String(err || 'Network error');
-      errors.push(
-        label +
-          ': ' +
-          rawMsg +
-          ' (check endpoint URL, CORS headers, and extension host permissions).'
-      );
+      const detail = isTimeout
+        ? 'Request timed out after 20s. Check that the API server is online and reachable.'
+        : /failed to fetch|networkerror|load failed/i.test(rawMsg)
+          ? 'Network error (' + rawMsg + '). Check the endpoint URL, CORS headers, and extension host permissions.'
+          : rawMsg;
+      errors.push(label + ': ' + detail);
     }
   }
 
@@ -1888,11 +2121,13 @@ async function postToWebhooks() {
 
   const totalRows = results.reduce((sum, r) => sum + r.rows, 0);
   if (errors.length > 0) {
+    const msg = errors.join(' | ');
+    console.error('[PageRelay]', msg);
     notify(
       'Webhook POST partial',
-      'Posted ' + results.length + ' filter(s) (' + totalRows + ' rows), ' + errors.length + ' failed.'
+      'Posted ' + results.length + ' filter(s) (' + totalRows + ' rows), ' + errors.length + ' failed: ' + msg
     );
-    return { ok: false, partial: true, error: errors.join(' | '), results, errors, totalRows };
+    return { ok: false, partial: true, error: msg, results, errors, totalRows };
   }
 
   notify('Webhook POST succeeded', 'Posted ' + results.length + ' filter(s) (' + totalRows + ' rows).');
@@ -2260,9 +2495,9 @@ function renderSummary(summary) {
     : 'Overwrite each filter tab in your Google Sheet';
   const whBtn = document.getElementById('btn-post-webhook');
   whBtn.hidden = !summary.webhooksEnabled;
-  whBtn.disabled = summary.totalRows === 0 || !summary.webhooksConfigured;
+  whBtn.disabled = summary.totalRows === 0;
   whBtn.title = !summary.webhooksConfigured
-    ? 'Set a valid https:// Webhook URL in Rules (Options)'
+    ? 'Click to see configuration error, or set Webhook URL / API token in Rules (Options)'
     : 'POST JSON snapshot(s) to configured Webhook API endpoints';
 
   const pauseBtn = document.getElementById('toggle-pause');
@@ -2375,6 +2610,9 @@ document.getElementById('btn-post-webhook').addEventListener('click', async () =
         ? ' (' + res.results.map((r) => r.filterName + ': ' + r.rows).join(', ') + ')'
         : '';
       showStatus('Posted ' + res.results.length + ' webhook snapshot(s)' + details + '.', false);
+    } else if (res && res.partial && Array.isArray(res.results)) {
+      const okPart = res.results.map((r) => r.filterName + ': ' + r.rows).join(', ');
+      showStatus('Partial POST — succeeded: ' + okPart + '. Failed: ' + (res.error || 'Unknown error.'), true);
     } else {
       showStatus((res && res.error) || 'Could not post to Webhook API.', true);
     }
@@ -2652,6 +2890,8 @@ function defaultWebhook() {
     itemsKey: 'items',
     itemFieldMap: '',
     coerceNumbers: true,
+    aggregateItems: false,
+    itemKeyFields: '',
   };
 }
 
@@ -2756,6 +2996,10 @@ function renderRules() {
           '</div>' +
           '<div class="wh-grid-2">' +
             '<span class="check"><input type="checkbox" data-r="' + rIdx + '" data-f="' + fIdx + '" data-wk="coerceNumbers"' + (wh.coerceNumbers !== false ? ' checked' : '') + ' /> Convert numeric strings to numbers</span>' +
+            '<span class="check"><input type="checkbox" data-r="' + rIdx + '" data-f="' + fIdx + '" data-wk="aggregateItems"' + (wh.aggregateItems ? ' checked' : '') + ' /> Sum duplicate items (merge numbers)</span>' +
+          '</div>' +
+          '<div class="wh-grid-2">' +
+            '<label>Item key fields (when summing)<input data-r="' + rIdx + '" data-f="' + fIdx + '" data-wk="itemKeyFields" placeholder="auto (non-numeric, e.g. name)" value="' + escAttr(wh.itemKeyFields) + '" /></label>' +
             '<label>Extra headers (Header: value lines)<textarea rows="2" data-r="' + rIdx + '" data-f="' + fIdx + '" data-wk="customHeaders">' + escAttr(wh.customHeaders) + '</textarea></label>' +
           '</div>' +
           '<p class="wh-note">Tokens are omitted when exporting JSON rules and never leave local extension storage except in the Authorization header.</p>' +
@@ -2929,13 +3173,44 @@ document.getElementById('save-all').addEventListener('click', async () => {
     }
   }
 
+  const tokenWarnings = [];
   for (const r of rules) {
     for (const f of r.filters || []) {
       if (f.webhook && f.webhook.enabled) {
+        const fname = f.name || 'Filter';
         const wurl = String(f.webhook.url || '').trim();
-        if (!/^https:\\/\\//i.test(wurl)) {
-          showNotice('Filter "' + (f.name || 'Filter') + '": Webhook URL must start with https://.', true);
+        let parsed = null;
+        try {
+          parsed = new URL(wurl);
+        } catch (_) {}
+        if (!parsed || parsed.protocol !== 'https:') {
+          showNotice('Filter "' + fname + '": Enter a valid https:// Webhook URL before saving.', true);
           return;
+        }
+        const authType = f.webhook.authType || 'bearer';
+        if (authType === 'header') {
+          const hname = String(f.webhook.authHeaderName || '').trim();
+          if (!/^[!#$%&'*+\\-.^_\\x60|~0-9A-Za-z]+$/.test(hname)) {
+            showNotice('Filter "' + fname + '": Enter a valid auth header name (e.g. X-API-Key).', true);
+            return;
+          }
+        }
+        if (authType !== 'none' && !String(f.webhook.authToken || '').trim()) {
+          tokenWarnings.push(fname);
+        }
+        const headerLines = String(f.webhook.customHeaders || '').split(/\\r?\\n/);
+        for (let i = 0; i < headerLines.length; i += 1) {
+          const line = headerLines[i].trim();
+          if (!line) continue;
+          const idx = line.indexOf(':');
+          if (idx <= 0 || !line.slice(idx + 1).trim()) {
+            showNotice('Filter "' + fname + '": Invalid extra header on line ' + (i + 1) + '. Use "Header: value".', true);
+            return;
+          }
+          if (!/^[!#$%&'*+\\-.^_\\x60|~0-9A-Za-z]+$/.test(line.slice(0, idx).trim())) {
+            showNotice('Filter "' + fname + '": Invalid extra header name on line ' + (i + 1) + '.', true);
+            return;
+          }
         }
       }
     }
@@ -2956,7 +3231,14 @@ document.getElementById('save-all').addEventListener('click', async () => {
       pagerelayRulesCustomized: true,
       pagerelayGlobalsCustomized: true,
     });
-    showNotice('Saved ' + rules.length + ' URL rule(s) and settings. Changes apply immediately.');
+    if (tokenWarnings.length > 0) {
+      showNotice(
+        'Saved rules, but API token is empty for: ' + tokenWarnings.join(', ') + '. POST will fail until you add it.',
+        true
+      );
+    } else {
+      showNotice('Saved ' + rules.length + ' URL rule(s) and settings. Changes apply immediately.');
+    }
   } catch (err) {
     showNotice('Failed to save settings: ' + ((err && err.message) || String(err)), true);
   }
