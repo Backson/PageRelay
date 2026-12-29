@@ -1,0 +1,6 @@
+{
+  "name": "PageRelay",
+  "description": "Configure, test, and download a Chrome extension that scrapes dynamically loaded websites and emails the extracted data as CSV.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
