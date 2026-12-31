@@ -2,6 +2,8 @@ export type ScrapeStrategy = 'auto' | 'network' | 'dom' | 'selector';
 
 export type BrowserTarget = 'chrome' | 'firefox';
 
+export type FirefoxDataCollectionMode = 'auto' | 'none' | 'websiteContent';
+
 export type OutputFormat = 'csv' | 'tsv' | 'json' | 'jsonl';
 
 export type CsvDelimiter = ',' | ';';
@@ -78,7 +80,10 @@ export interface UrlRule {
 export interface ExtensionConfig {
   extensionName: string;
   extensionDescription: string;
+  extensionVersion: string;
   targetBrowser: BrowserTarget;
+  firefoxAddonId: string;
+  firefoxDataCollection: FirefoxDataCollectionMode;
   allowAllHostsPermission: boolean;
   shortcutKey: ShortcutPreset;
   minCaptureIntervalMs: number;
@@ -206,7 +211,10 @@ export const DEFAULT_CONFIG: ExtensionConfig = {
   extensionName: 'PageRelay Collector',
   extensionDescription:
     'Passively collects data by URL and filter across multiple tabs, exporting grouped files in a ZIP archive on request.',
+  extensionVersion: '0.1.0',
   targetBrowser: 'chrome',
+  firefoxAddonId: '{8f4aa1fc-c71a-43ef-a9be-029bd2880683}',
+  firefoxDataCollection: 'websiteContent',
   allowAllHostsPermission: true,
   shortcutKey: 'Ctrl+Shift+E',
   minCaptureIntervalMs: 1500,

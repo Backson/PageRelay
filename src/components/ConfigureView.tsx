@@ -27,6 +27,12 @@ import type {
   WebhookPayloadMode,
 } from '../types';
 import {
+  getEffectiveFirefoxAddonId,
+  getEffectiveFirefoxDataCollection,
+  isValidFirefoxAddonId,
+  normalizeExtensionVersion,
+} from '../lib/extensionGenerator';
+import {
   createDefaultFilter,
   createDefaultUrlRule,
   createDefaultWebhookConfig,
@@ -424,6 +430,99 @@ export function ConfigureView({
                 Auto-clear on browser restart
               </label>
             </div>
+
+            {config.targetBrowser === 'firefox' && (
+              <div className="space-y-3 rounded-xl border border-slate-200 bg-white p-4">
+                <div>
+                  <h3 className="text-sm font-semibold text-slate-900">
+                    Firefox signing &amp; Mozilla Add-on metadata
+                  </h3>
+                  <p className="mt-0.5 text-xs text-slate-500">
+                    Required for permanent self-distributed signing on{' '}
+                    <span className="font-mono text-slate-700">addons.mozilla.org</span> (unlisted
+                    channel, Firefox 140+).
+                  </p>
+                </div>
+
+                <div className="grid grid-cols-1 gap-4 sm:grid-cols-[120px_minmax(0,1fr)_220px]">
+                  <label className="block text-xs font-semibold text-slate-700">
+                    Version (SemVer)
+                    <input
+                      type="text"
+                      value={config.extensionVersion}
+                      onChange={(e) => update('extensionVersion', e.target.value)}
+                      placeholder="0.1.0"
+                      className="mt-1.5 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 font-mono text-xs font-normal tabular-nums text-slate-900 focus:border-blue-600 focus:outline-none"
+                    />
+                  </label>
+
+                  <label className="block text-xs font-semibold text-slate-700">
+                    Add-on ID (<span className="font-mono font-normal">gecko.id</span>)
+                    <div className="mt-1.5 flex gap-2">
+                      <input
+                        type="text"
+                        value={config.firefoxAddonId}
+                        onChange={(e) => update('firefoxAddonId', e.target.value)}
+                        placeholder={getEffectiveFirefoxAddonId({ ...config, firefoxAddonId: '' })}
+                        className="min-w-0 flex-1 rounded-lg border border-slate-300 bg-white px-3 py-2 font-mono text-xs font-normal text-slate-900 focus:border-blue-600 focus:outline-none"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const id =
+                            typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+                              ? `{${crypto.randomUUID()}}`
+                              : `{${Date.now().toString(16).padStart(8, '0')}-0000-4000-8000-${Math.random().toString(16).slice(2, 14).padEnd(12, '0')}}`;
+                          update('firefoxAddonId', id);
+                        }}
+                        className="shrink-0 whitespace-nowrap rounded-lg border border-slate-300 bg-slate-50 px-2.5 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-100"
+                      >
+                        Generate UUID
+                      </button>
+                    </div>
+                  </label>
+
+                  <div className="block text-xs font-semibold text-slate-700">
+                    Data collection
+                    <div className="mt-1.5 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 font-mono text-xs font-normal text-slate-800">
+                      websiteContent
+                    </div>
+                  </div>
+                </div>
+
+                {(() => {
+                  const versionTrimmed = config.extensionVersion.trim();
+                  const versionValid = /^\d+(\.\d+){0,3}$/.test(versionTrimmed);
+                  const rawId = config.firefoxAddonId.trim();
+                  const idValid = !rawId || isValidFirefoxAddonId(rawId);
+                  const effectiveId = getEffectiveFirefoxAddonId(config);
+                  return (
+                    <div className="space-y-1 text-[11px] leading-relaxed text-slate-500">
+                      {!versionValid && (
+                        <p className="font-medium text-amber-700">
+                          Version must be 1–4 dot-separated numbers (e.g. 0.1.0). Falling back to{' '}
+                          <span className="font-mono">{normalizeExtensionVersion(versionTrimmed)}</span>.
+                        </p>
+                      )}
+                      {!idValid && (
+                        <p className="font-medium text-amber-700">
+                          Invalid ID format — falling back to{' '}
+                          <span className="font-mono">{effectiveId}</span>.
+                        </p>
+                      )}
+                      <p>
+                        Manifest always declares{' '}
+                        <span className="font-mono text-slate-700">
+                          data_collection_permissions.required: [&quot;websiteContent&quot;]
+                        </span>
+                        . Keep the Add-on ID identical across updates and increment{' '}
+                        <strong>Version</strong> before each new signing upload.
+                      </p>
+                    </div>
+                  );
+                })()}
+              </div>
+            )}
 
             <div className="rounded-xl border border-slate-200 bg-white p-4 space-y-3">
               <label className="inline-flex cursor-pointer items-center gap-2 text-sm font-semibold text-slate-900">
@@ -1517,7 +1616,7 @@ export function ConfigureView({
               <span>Target runtime</span>
               <span className="font-mono text-slate-800">
                 {config.targetBrowser === 'firefox'
-                  ? 'Firefox 128+ MV3'
+                  ? 'Firefox 140+ MV3'
                   : 'Chrome MV3'}
               </span>
             </div>

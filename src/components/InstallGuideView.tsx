@@ -16,8 +16,9 @@ export function InstallGuideView({ config, onDownloadZip }: InstallGuideViewProp
           Install and manage URL collection rules
         </h1>
         <p className="mt-2 text-[15px] leading-relaxed text-slate-600">
-          Everything runs locally inside {isFirefox ? 'Firefox' : 'Chrome'} with zero outbound
-          requests. Switch between Chrome and Firefox builds anytime in <strong>Configure</strong>.
+          Collection runs passively inside {isFirefox ? 'Firefox' : 'Chrome'}—outbound requests
+          only happen if you enable Google Sheets or a Webhook API and click to post. Switch
+          between Chrome and Firefox builds anytime in <strong>Configure</strong>.
         </p>
       </div>
 
@@ -51,7 +52,7 @@ export function InstallGuideView({ config, onDownloadZip }: InstallGuideViewProp
                 isFirefox ? 'border-slate-900 bg-white' : 'border-slate-200 bg-slate-50/70'
               }`}
             >
-              <div className="text-xs font-semibold text-slate-900">Mozilla Firefox (128+)</div>
+              <div className="text-xs font-semibold text-slate-900">Mozilla Firefox (140+)</div>
               <ol className="mt-2 list-decimal space-y-1 pl-4 text-xs leading-relaxed text-slate-600">
                 <li>Unzip the Firefox package to a folder.</li>
                 <li>
@@ -67,11 +68,43 @@ export function InstallGuideView({ config, onDownloadZip }: InstallGuideViewProp
                 </li>
               </ol>
               <p className="mt-2 text-[11px] leading-relaxed text-slate-500">
-                Temporary add-ons reset when Firefox restarts. For permanent installation, sign it
-                as an unlisted <span className="font-mono">.xpi</span> or use Firefox Developer
-                Edition.
+                Temporary add-ons reset when Firefox restarts. To install permanently, sign it as
+                a self-distributed <span className="font-mono">.xpi</span> below.
               </p>
             </div>
+          </div>
+
+          <div className="rounded-xl border border-slate-200 bg-white p-4 space-y-2">
+            <h3 className="text-xs font-semibold text-slate-900">
+              Self-distributed signing via Mozilla (permanent Firefox install)
+            </h3>
+            <ol className="list-decimal space-y-1 pl-4 text-xs leading-relaxed text-slate-600">
+              <li>
+                Select <strong>Firefox</strong> in <strong>Configure</strong> to confirm the
+                permanent <span className="font-mono text-slate-900">gecko.id</span> and SemVer{' '}
+                <strong>Version</strong> number (incremented before each new signing upload).
+              </li>
+              <li>
+                Data collection is always declared as{' '}
+                <span className="font-mono text-slate-900">websiteContent</span>. Click to
+                download the Firefox <span className="font-mono">.zip</span>.
+              </li>
+              <li>
+                Optional check inside the unzipped folder:{' '}
+                <span className="font-mono text-slate-900">npx web-ext lint --source-dir .</span>
+              </li>
+              <li>
+                Upload the <span className="font-mono">.zip</span> at{' '}
+                <span className="font-mono text-slate-900">addons.mozilla.org/developers/</span>{' '}
+                → <strong>Submit a New Add-on</strong> → <strong>On your own</strong> (unlisted),
+                or run{' '}
+                <span className="font-mono text-slate-900">
+                  npx web-ext sign --channel=unlisted --source-dir .
+                </span>
+                . Because all scripts are unminified, no separate source archive is needed.
+              </li>
+              <li>Download the signed <span className="font-mono">.xpi</span> and open it in Firefox.</li>
+            </ol>
           </div>
 
           <button

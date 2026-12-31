@@ -22,9 +22,16 @@ function loadSavedConfig(): ExtensionConfig {
     const raw = window.localStorage.getItem(STORAGE_KEY);
     if (!raw) return DEFAULT_CONFIG;
     const parsed = JSON.parse(raw) as Partial<ExtensionConfig>;
+    const savedVersion = String(parsed.extensionVersion || '').trim();
+    const savedId = String(parsed.firefoxAddonId || '').trim();
     return {
       ...DEFAULT_CONFIG,
       ...parsed,
+      extensionVersion:
+        !savedVersion || savedVersion === '3.2.0' ? DEFAULT_CONFIG.extensionVersion : savedVersion,
+      firefoxAddonId:
+        !savedId || /\.local$/i.test(savedId) ? DEFAULT_CONFIG.firefoxAddonId : savedId,
+      firefoxDataCollection: 'websiteContent',
       urlRules: Array.isArray(parsed.urlRules) ? parsed.urlRules : DEFAULT_CONFIG.urlRules,
     };
   } catch {
