@@ -116,10 +116,8 @@ function generateManifest(config: ExtensionConfig): string {
   if (config.contextMenuEnabled) permissions.push('contextMenus');
 
   const isFirefox = config.targetBrowser === 'firefox';
-  const outboundEnabled = hasOutboundEndpointsEnabled(config);
-  const defaultDescription = outboundEnabled
-    ? 'Passively collects data by URL and filter, exporting grouped ZIP archives or posting to user-configured endpoints on request.'
-    : 'Passively collects data by URL and filter across multiple tabs, exporting grouped files in a ZIP archive on request.';
+  const defaultDescription =
+    'Collects website content using configurable rules, exporting data as a ZIP archive or sending it to a remote server on request.';
 
   const manifest: Record<string, unknown> = {
     manifest_version: 3,

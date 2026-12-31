@@ -210,7 +210,7 @@ export function createDefaultUrlRule(overrides: Partial<UrlRule> = {}): UrlRule 
 export const DEFAULT_CONFIG: ExtensionConfig = {
   extensionName: 'PageRelay Collector',
   extensionDescription:
-    'Passively collects data by URL and filter across multiple tabs, exporting grouped files in a ZIP archive on request.',
+    'Collects website content using configurable rules, exporting data as a ZIP archive or sending it to a remote server on request.',
   extensionVersion: '0.1.0',
   targetBrowser: 'chrome',
   firefoxAddonId: '{8f4aa1fc-c71a-43ef-a9be-029bd2880683}',

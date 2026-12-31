@@ -24,9 +24,14 @@ function loadSavedConfig(): ExtensionConfig {
     const parsed = JSON.parse(raw) as Partial<ExtensionConfig>;
     const savedVersion = String(parsed.extensionVersion || '').trim();
     const savedId = String(parsed.firefoxAddonId || '').trim();
+    const savedDesc = String(parsed.extensionDescription || '').trim();
+    const oldDefaultDesc =
+      'Passively collects data by URL and filter across multiple tabs, exporting grouped files in a ZIP archive on request.';
     return {
       ...DEFAULT_CONFIG,
       ...parsed,
+      extensionDescription:
+        !savedDesc || savedDesc === oldDefaultDesc ? DEFAULT_CONFIG.extensionDescription : savedDesc,
       extensionVersion:
         !savedVersion || savedVersion === '3.2.0' ? DEFAULT_CONFIG.extensionVersion : savedVersion,
       firefoxAddonId:
